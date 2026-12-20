@@ -2,6 +2,8 @@
 
 A fast local LLM server for one NVIDIA Blackwell GPU on Windows. It speaks the OpenAI Chat Completions API, so most chat apps and the OpenAI client libraries work with it unchanged.
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/junioroo/blob/main/LICENSE)
+
 It runs one of three models:
 
 | Model | Name in requests | What to download |
