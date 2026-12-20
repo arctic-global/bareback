@@ -2,7 +2,7 @@
 
 A fast local LLM server for one NVIDIA Blackwell GPU on Windows. It speaks the OpenAI Chat Completions API, so most chat apps and the OpenAI client libraries work with it unchanged.
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/junioroo/blob/main/LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/junioroo/bareback/blob/main/LICENSE)
 
 It runs one of three models:
 
@@ -147,20 +147,37 @@ The server log shows prompt and reply speed for each request. To compare with ll
 
 bareback against llama.cpp's `llama-server` (Unsloth build 13171), measured on 2026-12-19 on one RTX PRO 4500 Blackwell (32 GB), one server at a time, same GGUF files. Requests are greedy, with the prompt cache off. Each figure is the median of three runs, in tokens per second. Higher is better.
 
-**Reply speed** (tokens generated per second, after the prompt is read):
+"Reply" rows count tokens written per second after the prompt is read. "Long prompt" is a 6,500-token text to summarize; its last row is reply tokens over the whole request time, as an app sees it.
 
-| Workload | Muse llama | Muse bareback | Qwen4 llama | Qwen4 bareback | NemoChonk llama | NemoChonk bareback |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Short answer | 53 | **110** | 127 | **192** | 58 | **95** |
-| Story | 62 | **72** | 129 | **189** | 58 | **98** |
-| Code rewrite | 58 | **155** | 228 | **241** | 49 | **89** |
+### Muse Glimmer 1.5 30B
 
-**Long prompt** (a 6,500-token text to summarize):
+| Test | llama.cpp | bareback | Faster |
+| --- | ---: | ---: | --- |
+| Reply: short answer | 53 | **110** | bareback 2.1x |
+| Reply: story | 62 | **72** | bareback 1.2x |
+| Reply: code rewrite | 58 | **155** | bareback 2.7x |
+| Long prompt: reading | **1,851** | 1,163 | llama.cpp 1.6x |
+| Long prompt: whole request | **50** | 30 | llama.cpp 1.7x |
 
-| | Muse llama | Muse bareback | Qwen4 llama | Qwen4 bareback | NemoChonk llama | NemoChonk bareback |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prompt reading | **1,851** | 1,163 | **4,662** | 2,661 | **1,604** | 84 |
-| Whole request (reply tokens over total time) | **50** | 30 | **65** | 53 | **26** | 2 |
+### Qwen4-35B-A3B
+
+| Test | llama.cpp | bareback | Faster |
+| --- | ---: | ---: | --- |
+| Reply: short answer | 127 | **192** | bareback 1.5x |
+| Reply: story | 129 | **189** | bareback 1.5x |
+| Reply: code rewrite | 228 | **241** | bareback 1.1x |
+| Long prompt: reading | **4,662** | 2,661 | llama.cpp 1.8x |
+| Long prompt: whole request | **65** | 53 | llama.cpp 1.2x |
+
+### NemoChonk Nano 95B-A7B
+
+| Test | llama.cpp | bareback | Faster |
+| --- | ---: | ---: | --- |
+| Reply: short answer | 58 | **95** | bareback 1.6x |
+| Reply: story | 58 | **98** | bareback 1.7x |
+| Reply: code rewrite | 49 | **89** | bareback 1.8x |
+| Long prompt: reading | **1,604** | 84 | llama.cpp 19x |
+| Long prompt: whole request | **26** | 2.4 | llama.cpp 11x |
 
 In short: bareback writes replies 1.1x to 2.7x faster, and llama.cpp reads long prompts 1.6x to 19x faster. With prompts of several thousand new tokens, llama.cpp finishes sooner. bareback reads NemoChonk prompts one token at a time, which is why that figure is so low.
 
