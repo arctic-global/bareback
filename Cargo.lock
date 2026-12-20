@@ -44,6 +44,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "bareback"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "fancy-regex 0.16.2",
+ "fastrand",
+ "half",
+ "jsonschema",
+ "libloading",
+ "llguidance",
+ "memmap2",
+ "serde_json",
+ "tiny_http",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -663,23 +680,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "bareback"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cudarc",
- "fancy-regex 0.16.2",
- "fastrand",
- "half",
- "jsonschema",
- "libloading",
- "llguidance",
- "memmap2",
- "serde_json",
- "tiny_http",
 ]
 
 [[package]]

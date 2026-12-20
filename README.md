@@ -139,7 +139,30 @@ Replies are sped up by guessing several tokens ahead and checking them in one pa
 
 Qwen4 also serves up to eight overlapping requests together. The others serve one request at a time and queue the rest.
 
-The server log shows prompt and reply speed for each request.
+The server log shows prompt and reply speed for each request. To compare with llama.cpp on your own machine, see [Compare with llama.cpp](docs/development.md#compare-with-llamacpp).
+
+## Benchmarks
+
+bareback against llama.cpp's `llama-server` (Unsloth build 13171), measured on 2026-12-19 on one RTX PRO 4500 Blackwell (32 GB), one server at a time, same GGUF files. Requests are greedy, with the prompt cache off. Each figure is the median of three runs, in tokens per second. Higher is better.
+
+**Reply speed** (tokens generated per second, after the prompt is read):
+
+| Workload | Muse llama | Muse bareback | Qwen4 llama | Qwen4 bareback | NemoChonk llama | NemoChonk bareback |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short answer | 53 | **110** | 127 | **192** | 58 | **95** |
+| Story | 62 | **72** | 129 | **189** | 58 | **98** |
+| Code rewrite | 58 | **155** | 228 | **241** | 49 | **89** |
+
+**Long prompt** (a 6,500-token text to summarize):
+
+| | Muse llama | Muse bareback | Qwen4 llama | Qwen4 bareback | NemoChonk llama | NemoChonk bareback |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prompt reading | **1,851** | 1,163 | **4,662** | 2,661 | **1,604** | 84 |
+| Whole request (reply tokens over total time) | **50** | 30 | **65** | 53 | **26** | 2 |
+
+In short: bareback writes replies 1.1x to 2.7x faster, and llama.cpp reads long prompts 1.6x to 19x faster. With prompts of several thousand new tokens, llama.cpp finishes sooner. bareback reads NemoChonk prompts one token at a time, which is why that figure is so low.
+
+Both servers used their speculation where available: n-gram on llama.cpp, n-gram plus the DFlash-2 drafter for Muse on bareback, and n-gram for Qwen4 on bareback (the DFlash2 file was not downloaded). NemoChonk ran without speculation on both. Muse always reasons on bareback, and llama-server ran Muse with its default reasoning setting; Qwen4 and NemoChonk ran without reasoning on both. The exact commands are in [docs/development.md](docs/development.md#compare-with-llamacpp). Run `tests/bench.py` to measure your own machine.
 
 ## Troubleshooting
 

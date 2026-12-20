@@ -67,3 +67,27 @@ To compare schedulers with 20 tools and temperature 0.9, use the following comma
 ```
 
 The optional [smoke test](tests/smoke.ps1) starts a temporary server on port 19437 with the release binary and local target model. It exercises greedy and sampled decoding, thinking, streaming, long prompts, JSON, function calls, cache isolation and overlapping requests, which must return the answers of the same requests alone. It uses DFlash2 when available. Run `.\tests\smoke.ps1 -Mtp` to include native MTP and hybrid, compare greedy and seeded completions with single-token decoding, and test prompt reuse above the sparse attention boundary. It requires a PowerShell environment that permits scripts. To test manually, use the API example in the README. It also checks that a stream stays silent until the prompt is read and ends with `timings`. Timing in the server log starts after tokenization and excludes model loading. Decode throughput counts every generated token over the time since the prompt was read, as `timings.predicted_per_second` does.
+
+## Compare with llama.cpp
+
+`tests/bench.py` (Python 3, no packages needed) sends the same four requests to any OpenAI-compatible server: a short answer, a story, a code rewrite and a summary of a 6,000-word prompt. Requests are greedy with `cache_prompt` off, so every prompt is read from scratch. It reads `timings` from each reply, which llama-server and bareback both return.
+
+Run it from this folder against one server at a time, with the same model file and nothing else using the GPU:
+
+```powershell
+python tests/bench.py --url http://127.0.0.1:61815/v1 --label llama
+python tests/bench.py --url http://127.0.0.1:8080/v1 --label bareback
+python tests/bench.py --compare target/bench-llama.json target/bench-bareback.json
+```
+
+The last command prints three Markdown tables: prompt reading, reply speed, and whole request (reply tokens over the full request time, as a client sees it). Each figure is the median of three runs (`--runs`). Reasoning follows each server's default; pass `--reasoning-effort low` (or another level) to send the same setting to both.
+
+The README tables were measured with these servers, each on its own, with the GPU otherwise idle:
+
+| Model | llama-server options | bareback options |
+| --- | --- | --- |
+| Muse | `-ngl 999 -fa on -c 32768 -np 1 --spec-type ngram-mod` | `--model <gguf>` (drafter found in the Hugging Face cache) |
+| Qwen4 | `-ngl 999 -fa on -c 32768 -np 1 --reasoning off --spec-type ngram-mod -ot per_layer_token_embd=CPU` | none (default model, no DFlash2 file) |
+| NemoChonk | `-fa on -c 32768 -np 1 --reasoning off` (llama-server fits the 35 GB model itself) | `--model <gguf>` |
+
+Prompt reading figures for prompts under a few hundred tokens are left out of the README: they are noisy on both servers, and bareback's NemoChonk timing for 25-token prompts is not plausible.
