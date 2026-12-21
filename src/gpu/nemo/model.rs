@@ -31,6 +31,52 @@ impl Nemo {
         self.stream.synchronize()?;
         Ok(out)
     }
+    fn read_u32s(&self, src: u64, out: &mut [u32]) -> Result<()> {
+        let mut pin = self.pin_out.lock().unwrap();
+        unsafe {
+            pin.copy_slice_from_device(0, src, out.len(), self.stream.cu_stream())?;
+        }
+        self.stream.synchronize()?;
+        out.copy_from_slice(&pin.as_slice()[..out.len()]);
+        Ok(())
+    }
+    fn upload_params(&mut self, header: &[u32], tail: Option<&[u32]>) -> Result<()> {
+        let data = self.pin_params.as_mut_slice();
+        data[..header.len()].copy_from_slice(header);
+        let n = if let Some(t) = tail {
+            data[header.len()..header.len() + t.len()].copy_from_slice(t);
+            header.len() + t.len()
+        } else {
+            header.len()
+        };
+        unsafe {
+            self.pin_params
+                .copy_slice_to_device(0, self.s.params, n, self.stream.cu_stream())
+        }
+    }
+}
+
+fn unpack_ranks(words: &[u32]) -> Result<Vec<(usize, f32)>> {
+    let mut out = Vec::with_capacity(words.len() / 2);
+    for &[id, key] in words.as_chunks::<2>().0 {
+        if key == 0 {
+            break;
+        }
+        let val = f32::from_bits(
+            key ^ if key >> 31 == 1 {
+                0x8000_0000
+            } else {
+                u32::MAX
+            },
+        );
+        ensure!(
+            val.is_finite() && (id as usize) < VOCAB,
+            "bad sampling rank"
+        );
+        out.push((id as usize, val));
+    }
+    ensure!(!out.is_empty(), "no valid continuation");
+    Ok(out)
 }
 
 impl Model for Nemo {
@@ -68,8 +114,13 @@ impl Model for Nemo {
             self.reset()?;
         }
         let reused = self.history.len();
-        for (i, &t) in ids[reused..].iter().enumerate() {
-            self.forward(t)?;
+        let rem = &ids[reused..];
+        let last = rem.len() - 1;
+        for (i, &t) in rem.iter().enumerate() {
+            self.forward_ex(t, i == last)?;
+            if i & 3 == 3 {
+                self.stream.synchronize()?;
+            }
             if i % PROGRESS_EVERY == PROGRESS_EVERY - 1 {
                 progress(self)?;
             }
@@ -81,18 +132,14 @@ impl Model for Nemo {
     }
     fn greedy(&self) -> Result<u32> {
         let mut best = [0u32];
-        unsafe {
-            cudarc::driver::result::memcpy_dtoh_async(
-                &mut best,
-                self.s.best,
-                self.stream.cu_stream(),
-            )
-        }?;
-        self.stream.synchronize()?;
+        self.read_u32s(self.s.best, &mut best)?;
         Ok(best[0])
     }
     fn fast_sample(&self) -> bool {
-        false
+        true
+    }
+    fn max_gpu_k(&self) -> usize {
+        SAMPLE_K
     }
     fn candidates(
         &mut self,
@@ -102,7 +149,19 @@ impl Model for Nemo {
     ) -> Result<Vec<(usize, f32)>> {
         ensure!(row.is_none(), "{NO_SPECULATION}");
         ensure!((1..=VOCAB).contains(&k), "bad candidate count");
-        cpu_candidates(self.logits()?, mask, k)
+        ensure!(
+            mask.is_none_or(|m| m.len() >= VOCAB / 32),
+            "short token mask"
+        );
+        if k > SAMPLE_K {
+            return cpu_candidates(self.logits()?, mask, k);
+        }
+        let hdr = [0u32, k as u32, u32::from(mask.is_some())];
+        self.upload_params(&hdr, mask.map(|m| &m[..VOCAB / 32]))?;
+        self.rank_logits()?;
+        let mut raw = [0u32; 2 * SAMPLE_K];
+        self.read_u32s(self.s.ranked, &mut raw[..2 * k])?;
+        unpack_ranks(&raw[..2 * k])
     }
 
     fn verify_sized(&mut self, _: &[u32], _: bool, _: bool) -> Result<Verification> {

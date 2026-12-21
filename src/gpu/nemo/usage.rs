@@ -5,7 +5,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 // Tokens between saves of the pick counts.
-const SAVE_EVERY: usize = 2048;
+const SAVE_EVERY: usize = 512;
 
 pub(super) struct Usage {
     path: PathBuf,

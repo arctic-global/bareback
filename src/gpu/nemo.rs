@@ -6,18 +6,24 @@ use anyhow::{ensure, Context, Result};
 use cudarc::driver::{
     CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 
 mod load;
 mod model;
 mod pass;
 mod usage;
 
-pub const CONTEXT: usize = 65_536;
+pub const CONTEXT: usize = 131_072;
 const EMBD: usize = 3072;
 const VOCAB: usize = 262_144;
 const EXPERTS: usize = 512;
 const TOP_K: usize = 2048;
+const SAMPLE_K: usize = 64;
+const TOP_TILES: usize = VOCAB.div_ceil(1024);
+const TOP_MID: usize = TOP_TILES.div_ceil(16);
+const SAMPLE_PARAMS: usize = 3 + VOCAB / 32;
+const EMBD_ROW_BYTES: usize = EMBD / 32 * 34;
+const PIN_IN_STRIDE: usize = 4 + EMBD_ROW_BYTES;
 // Matrix-vector kernels: a warp per row, this many rows per block.
 const MV_ROWS_PER_BLOCK: usize = 4;
 // Rows of the stacked input matrices: q k v gate beta alpha, and q k v index key.
@@ -47,6 +53,18 @@ struct Experts {
     kind: i32,
 }
 
+pub(super) struct MmapStage {
+    pub(super) ids_host: *mut i32,
+    pub(super) split: usize,
+    pub(super) up_base: *const u8,
+    pub(super) up_bytes: usize,
+    pub(super) up_dst: *mut u8,
+    pub(super) down_base: *const u8,
+    pub(super) down_bytes: usize,
+    pub(super) down_dst: *mut u8,
+    pub(super) order: Box<[usize]>,
+}
+
 struct Moe {
     read: u64,
     pre_norm: u64,
@@ -60,6 +78,9 @@ struct Moe {
     count: u64,
     up: Experts,
     down: Experts,
+    mmap_stage: usize,
+    bounce_up: u64,
+    bounce_down: u64,
     shared_up: u64,
     shared_down: u64,
 }
@@ -153,8 +174,13 @@ struct Scratch {
     wide: u64,
     logits: u64,
     best: u64,
-    // The position of the current token, read by the kernels.
+    params: u64,
+    top_tiles: u64,
+    top_mid: u64,
+    ranked: u64,
+    // The position of the current token, followed immediately by its Q8_0 embedding row.
     pos: u64,
+    embd_row: u64,
 }
 
 pub struct Nemo {
@@ -167,15 +193,23 @@ pub struct Nemo {
     head: Mix,
     output: u64,
     s: Scratch,
+    pin_in: PinnedBuf<u8>,
+    pin_slot: usize,
+    pin_params: PinnedBuf<u32>,
+    pin_out: Mutex<PinnedBuf<u32>>,
     // Recurrent state to clear for a new sequence: pointer and bytes.
     states: Vec<(u64, usize)>,
     split: usize,
     usage: usage::Usage,
     history: Vec<u32>,
-    // The captured pass before and after the indexer limit (TOP_K positions).
+    // Captured passes before and after the indexer limit (TOP_K positions):
+    // full (with LM head) and prefill (skipping LM head).
     graphs: Vec<CudaGraph>,
+    prefill_graphs: Vec<CudaGraph>,
     _device: Vec<CudaSlice<u8>>,
     _host: Vec<PinnedBuf<u8>>,
+    _stages: Vec<Box<MmapStage>>,
+    _extra_files: Vec<FileMap>,
     _module: Arc<CudaModule>,
 }
 
@@ -215,7 +249,7 @@ impl Nemo {
         let warps = MV_ROWS_PER_BLOCK as u32 * 32;
         self.run(
             "nc_mv_q8",
-            (rows.div_ceil(MV_ROWS_PER_BLOCK), 1),
+            (rows.div_ceil(MV_ROWS_PER_BLOCK * 2), 1),
             warps,
             &args,
         )

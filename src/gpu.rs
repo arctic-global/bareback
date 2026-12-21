@@ -69,6 +69,7 @@ pub fn compile() -> Result<(Arc<CudaStream>, Arc<CudaModule>)> {
         source,
         CompileOptions {
             arch: Some("compute_120"),
+            use_fast_math: Some(true),
             ..Default::default()
         },
     )

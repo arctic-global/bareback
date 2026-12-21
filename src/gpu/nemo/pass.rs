@@ -1,6 +1,5 @@
 // One token through the layer stack.
 use super::{Arg::*, *};
-use half::f16;
 
 const CHANNELS: usize = 16896;
 // Blocks of 8 warps that score the indexed positions in a grid-stride loop.
@@ -10,26 +9,42 @@ const EXPERT_BLOCK_ROWS: usize = 32;
 
 impl Nemo {
     pub(super) fn forward(&mut self, token: u32) -> Result<()> {
+        self.forward_ex(token, true)
+    }
+
+    pub(super) fn forward_ex(&mut self, token: u32, with_head: bool) -> Result<()> {
         let pos = self.history.len();
         ensure!(pos < CONTEXT, "context is full");
-        self.embed(token)?;
+        ensure!((token as usize) < VOCAB, "token {token} out of range");
+        let at = self.pin_slot * PIN_IN_STRIDE;
+        self.pin_slot = (self.pin_slot + 1) & 7;
+        let dst = &mut self.pin_in.as_mut_slice()[at..at + PIN_IN_STRIDE];
+        dst[..4].copy_from_slice(&(pos as i32).to_le_bytes());
+        let src = &self.file.data[self.embd + token as usize * EMBD_ROW_BYTES..][..EMBD_ROW_BYTES];
+        dst[4..].copy_from_slice(src);
         unsafe {
-            cudarc::driver::result::memcpy_htod_async(
+            self.pin_in.copy_slice_to_device(
+                at,
                 self.s.pos,
-                &[pos as i32],
+                PIN_IN_STRIDE,
                 self.stream.cu_stream(),
             )
         }?;
-        self.graphs[usize::from(pos >= TOP_K)].launch()?;
+        let graphs = if with_head {
+            &self.graphs
+        } else {
+            &self.prefill_graphs
+        };
+        graphs[usize::from(pos >= TOP_K)].launch()?;
         self.history.push(token);
         self.note_token();
         Ok(())
     }
 
-    // The pass after the embedding, as one CUDA graph. Kernels read the
+    // The pass including GPU embedding, as one CUDA graph. Kernels read the
     // position from the GPU; past TOP_K positions the indexer picks the keys.
-    pub(super) fn record(&self, indexed: bool) -> Result<CudaGraph> {
-        self.capture(|| self.enqueue(indexed))
+    pub(super) fn record(&self, indexed: bool, with_head: bool) -> Result<CudaGraph> {
+        self.capture(|| self.enqueue(indexed, with_head))
     }
 
     pub(super) fn capture(&self, work: impl FnOnce() -> Result<()>) -> Result<CudaGraph> {
@@ -47,39 +62,70 @@ impl Nemo {
         graph?.context("empty CUDA graph")
     }
 
-    fn enqueue(&self, indexed: bool) -> Result<()> {
+    fn enqueue(&self, indexed: bool, with_head: bool) -> Result<()> {
+        let s = &self.s;
+        self.run("nc_embed_q8", (EMBD / 32, 1), 32, &[P(s.embd_row), P(s.streams)])?;
         for i in 0..self.layers.len() {
             self.layer(i, indexed)?;
         }
-        let s = &self.s;
-        self.read(&self.head, s.cur)?;
-        self.mv(self.output, s.cur, s.logits, EMBD, VOCAB, false)?;
-        self.run(
-            "nc_argmax",
-            (1, 1),
-            1024,
-            &[P(s.logits), I(VOCAB as i32), P(s.best)],
-        )
+        if with_head {
+            self.read(&self.head, s.cur)?;
+            self.mv(self.output, s.cur, s.logits, EMBD, VOCAB, false)?;
+            self.run(
+                "nc_argmax",
+                (1, 1),
+                1024,
+                &[P(s.logits), I(VOCAB as i32), P(s.best)],
+            )?;
+        }
+        Ok(())
     }
 
-    // The Q8_0 embedding row, repeated into the three residual streams.
-    fn embed(&self, token: u32) -> Result<()> {
-        ensure!((token as usize) < VOCAB, "token {token} out of range");
-        let row = EMBD / 32 * 34;
-        let bytes = &self.file.data[self.embd + token as usize * row..][..row];
-        let mut x = vec![0f32; 3 * EMBD];
-        for (b, blk) in bytes.as_chunks::<34>().0.iter().enumerate() {
-            let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-            for (j, q) in blk[2..].iter().enumerate() {
-                x[32 * b + j] = d * *q as i8 as f32;
-            }
-        }
-        x.copy_within(0..EMBD, EMBD);
-        x.copy_within(0..EMBD, 2 * EMBD);
-        unsafe {
-            cudarc::driver::result::memcpy_htod_async(self.s.streams, &x, self.stream.cu_stream())
-        }?;
-        Ok(())
+    pub(super) fn rank_logits(&self) -> Result<()> {
+        let s = &self.s;
+        let (t1, t2) = ((TOP_TILES * SAMPLE_K) as i32, (TOP_MID * SAMPLE_K) as i32);
+        self.run(
+            "mg_top",
+            (TOP_TILES, 1),
+            256,
+            &[
+                P(s.logits),
+                P(s.params),
+                P(0),
+                P(s.top_tiles),
+                I(VOCAB as i32),
+                I(VOCAB as i32),
+                I(t1),
+            ],
+        )?;
+        self.run(
+            "mg_top",
+            (TOP_MID, 1),
+            256,
+            &[
+                P(s.logits),
+                P(s.params),
+                P(s.top_tiles),
+                P(s.top_mid),
+                I(t1),
+                I(t1),
+                I(t2),
+            ],
+        )?;
+        self.run(
+            "mg_top",
+            (1, 1),
+            256,
+            &[
+                P(s.logits),
+                P(s.params),
+                P(s.top_mid),
+                P(s.ranked),
+                I(t2),
+                I(t2),
+                I(SAMPLE_K as i32),
+            ],
+        )
     }
 
     fn layer(&self, i: usize, indexed: bool) -> Result<()> {
@@ -215,7 +261,7 @@ impl Nemo {
             F(self.scale),
         ];
         self.run("nc_route", (1, 1), 32, &route)?;
-        self.experts(&m.up, &m.down)?;
+        self.experts(m)?;
         let mix = [P(s.eout), P(s.wts), P(m.routed_norm), P(s.routed)];
         self.run("nc_moe_mix", (1, 1), 768, &mix)?;
         self.mv(m.shared_up, s.cur, s.wide, EMBD, 4096, false)?;
@@ -223,24 +269,52 @@ impl Nemo {
         self.mv(m.shared_down, s.wide, s.update, 4096, EMBD, false)?;
         self.mv(m.latent_up, s.routed, s.update, 768, EMBD, true)
     }
-    pub(super) fn experts(&self, up: &Experts, down: &Experts) -> Result<()> {
+    pub(super) fn experts(&self, m: &Moe) -> Result<()> {
         let (s, split) = (&self.s, self.split as i32);
-        self.stage(up, down)?;
+        let (stage_up, stage_down) = if m.mmap_stage != 0 {
+            let st = unsafe { &*(m.mmap_stage as *const MmapStage) };
+            unsafe {
+                let err = cudarc::driver::sys::cuMemcpyDtoHAsync_v2(
+                    st.ids_host.cast(),
+                    s.ids,
+                    40,
+                    self.stream.cu_stream(),
+                );
+                ensure!(
+                    err == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                    "cuMemcpyDtoHAsync ids: {err:?}"
+                );
+                let err = cudarc::driver::sys::cuLaunchHostFunc(
+                    self.stream.cu_stream(),
+                    Some(stage_from_mmap_cb),
+                    m.mmap_stage as *mut std::ffi::c_void,
+                );
+                ensure!(
+                    err == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                    "cuLaunchHostFunc stage: {err:?}"
+                );
+            }
+            (m.bounce_up, m.bounce_down)
+        } else {
+            self.stage(&m.up, &m.down)?;
+            (s.stage_up, s.stage)
+        };
         let args = [
             P(s.latent),
-            P(up.gpu),
-            P(s.stage_up),
+            P(m.up.gpu),
+            P(stage_up),
             I(split),
+            I(m.up.kind),
             P(s.ids),
             P(s.hidden),
         ];
         self.run("nc_exp_up", (4096 / EXPERT_BLOCK_ROWS, 10), 256, &args)?;
         let args = [
             P(s.hidden),
-            P(down.gpu),
-            P(s.stage),
+            P(m.down.gpu),
+            P(stage_down),
             I(split),
-            I(down.kind),
+            I(m.down.kind),
             P(s.ids),
             P(s.eout),
         ];
@@ -263,5 +337,26 @@ impl Nemo {
             P(s.stage),
         ];
         self.run("nc_stage", (32, 20), 256, &args)
+    }
+}
+
+unsafe extern "C" fn stage_from_mmap_cb(user_data: *mut std::ffi::c_void) {
+    let st = &*(user_data as *const MmapStage);
+    let ids = std::slice::from_raw_parts(st.ids_host, 10);
+    for (y, &slot_i) in ids.iter().enumerate() {
+        let slot = slot_i as usize;
+        if slot >= st.split {
+            let e = st.order[slot - st.split];
+            std::ptr::copy_nonoverlapping(
+                st.up_base.add(e * st.up_bytes),
+                st.up_dst.add(y * st.up_bytes),
+                st.up_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                st.down_base.add(e * st.down_bytes),
+                st.down_dst.add(y * st.down_bytes),
+                st.down_bytes,
+            );
+        }
     }
 }

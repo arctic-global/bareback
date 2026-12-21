@@ -10,7 +10,7 @@ It runs one of three models:
 | --- | --- | --- |
 | Qwen4-35B-A3B (default) | `qwen4-35b-a3b` | Both `AD-IQ4_XS` shards of `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` |
 | Muse Glimmer 1.5 30B (text only) | `muse-glimmer-1.5-30b` | `Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf` from `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` |
-| NemoChonk Nano 95B-A7B | `nemochonk-nano-95b-a7b` | The `IQ2_M` folder of `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF` |
+| NemoChonk Nano 95B-A7B | `nemochonk-nano-95b-a7b` | The `IQ2_M` or `MXFP4_MOE` folder of `AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF` |
 
 Other models and quantizations do not load.
 
@@ -64,7 +64,7 @@ Get-ChildItem -Recurse "$env:USERPROFILE\.cache\huggingface\hub" -Filter *.gguf 
 
 ## 3. Start the server
 
-Give the model file with `--model`. For Qwen4, give the first shard (`...-00001-of-00002.gguf`); the second must sit beside it.
+Give the model file with `--model`. For multi-shard models (Qwen4, NemoChonk `MXFP4_MOE`), give the first shard (`...-00001-of-00002.gguf`); the remaining shards must sit beside it.
 
 ```powershell
 .\target\release\bareback.exe --model "C:\path\to\Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf"
@@ -169,7 +169,7 @@ bareback against llama.cpp's `llama-server` (Unsloth build 13171), measured on 2
 | Long prompt: reading | **4,662** | 2,661 | llama.cpp 1.8x |
 | Long prompt: whole request | **65** | 53 | llama.cpp 1.2x |
 
-### NemoChonk Nano 95B-A7B
+### NemoChonk Nano 95B-A7B (`IQ2_M`)
 
 | Test | llama.cpp | bareback | Faster |
 | --- | ---: | ---: | --- |
@@ -178,6 +178,18 @@ bareback against llama.cpp's `llama-server` (Unsloth build 13171), measured on 2
 | Reply: code rewrite | 49 | **89** | bareback 1.8x |
 | Long prompt: reading | **1,604** | 84 | llama.cpp 19x |
 | Long prompt: whole request | **26** | 2.4 | llama.cpp 11x |
+
+### NemoChonk Nano 95B-A7B (`MXFP4_MOE`, 128k context)
+
+Measured on 2026-12-20 on the same RTX PRO 4500 Blackwell (32 GB VRAM, 32 GB system RAM; 274/512 experts per layer in VRAM, 14.1 GiB pinned in RAM, 9 MoE layers streamed via mmap bounce, with saved `.experts` usage heatmap). Warm run, prompt cache off:
+
+| Test | llama.cpp | bareback | Faster |
+| --- | ---: | ---: | --- |
+| Reply: short answer | 38 | **80** | bareback 2.1x |
+| Reply: math & logic | 34 | **72** | bareback 2.1x |
+| Reply: story | 38 | **76** | bareback 2.0x |
+| Reply: code rewrite | 38 | **78** | bareback 2.1x |
+| Reply: sampled (`temp=0.7, top_k=40`) | — | **80** | GPU top-k |
 
 In short: bareback writes replies 1.1x to 2.7x faster, and llama.cpp reads long prompts 1.6x to 19x faster. With prompts of several thousand new tokens, llama.cpp finishes sooner. bareback reads NemoChonk prompts one token at a time, which is why that figure is so low.
 

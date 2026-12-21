@@ -48,6 +48,17 @@ KERNEL nc_write(float *s,const float *mix,const float *w,const float *u){
     for(int m=0;m<3;m++) s[m*NC_E+i]=mix[3*m]*a+mix[3*m+1]*b+mix[3*m+2]*c+w[m]*u[i];
 }
 
+// Dequantize one Q8_0 embedding row (3072 = 96 * 32) into the 3 residual streams.
+// Grid (96, 1), block 32.
+KERNEL nc_embed_q8(const byte *row,float *streams){
+    const byte *blk=row+B*34;
+    float d=fp16(blk);
+    float v=d*(float)(signed char)blk[2+T];
+    int i=B*32+T;
+    streams[i]=v;
+    streams[NC_E+i]=v;
+    streams[2*NC_E+i]=v;
+}
 // Q8_0 weights repacked at load: int8 quants [rows][cols], then the f16
 // scales [rows][cols/32], so a lane reads 16 aligned quants at a time.
 KERNEL nc_repack_q8(const byte *src,byte *dst,int rows,int cols){
@@ -62,23 +73,35 @@ DEVICE float nc_dot4i(int q,float4 x){
     return (float)(signed char)q*x.x+(float)(signed char)(q>>8)*x.y
           +(float)(signed char)(q>>16)*x.z+(float)(q>>24)*x.w;
 }
-// y = (add ? y : 0) + W x for a repacked Q8_0 matrix. One warp per row.
+// y = (add ? y : 0) + W x for a repacked Q8_0 matrix. One warp per 2 rows.
 KERNEL nc_mv_q8(const byte *w,const float *x,float *y,int cols,int rows,int add){
-    int r=B*(blockDim.x/32)+T/32, lane=T%32;
-    if(r>=rows) return;
-    const int4 *q=(const int4*)(w+(size_t)r*cols);
-    const byte *sc=w+(size_t)rows*cols+(size_t)r*(cols/32)*2;
+    int r0=(B*(blockDim.x/32)+T/32)*2, lane=T%32;
+    if(r0>=rows) return;
+    bool has1=r0+1<rows;
+    const int4 *q0=(const int4*)(w+(size_t)r0*cols);
+    const int4 *q1=has1?(const int4*)(w+(size_t)(r0+1)*cols):q0;
+    const byte *sc0=w+(size_t)rows*cols+(size_t)r0*(cols/32)*2;
+    const byte *sc1=has1?sc0+(cols/32)*2:sc0;
     const float4 *x4=(const float4*)x;
-    float acc=0.f;
+    float acc0=0.f, acc1=0.f;
     #pragma unroll 4
     for(int i=lane;i<cols/16;i+=32){
-        int4 v=__ldg(q+i);
-        float s=nc_dot4i(v.x,x4[4*i])+nc_dot4i(v.y,x4[4*i+1])
-               +nc_dot4i(v.z,x4[4*i+2])+nc_dot4i(v.w,x4[4*i+3]);
-        acc+=fp16(sc+(i/2)*2)*s;
+        float4 a0=x4[4*i], a1=x4[4*i+1], a2=x4[4*i+2], a3=x4[4*i+3];
+        int4 v0=__ldg(q0+i);
+        float s0=nc_dot4i(v0.x,a0)+nc_dot4i(v0.y,a1)+nc_dot4i(v0.z,a2)+nc_dot4i(v0.w,a3);
+        acc0+=fp16(sc0+(i/2)*2)*s0;
+        if(has1){
+            int4 v1=__ldg(q1+i);
+            float s1=nc_dot4i(v1.x,a0)+nc_dot4i(v1.y,a1)+nc_dot4i(v1.z,a2)+nc_dot4i(v1.w,a3);
+            acc1+=fp16(sc1+(i/2)*2)*s1;
+        }
     }
-    acc=warp(acc);
-    if(lane==0) y[r]=(add?y[r]:0.f)+acc;
+    acc0=warp(acc0);
+    if(lane==0) y[r0]=(add?y[r0]:0.f)+acc0;
+    if(has1){
+        acc1=warp(acc1);
+        if(lane==0) y[r0+1]=(add?y[r0+1]:0.f)+acc1;
+    }
 }
 // y = W x for an f32 matrix, cols a multiple of 4. One warp per row.
 KERNEL nc_mv_f32(const float *w,const float *x,float *y,int cols,int rows){
@@ -309,19 +332,46 @@ DEVICE float nc_dot8(Grid8 g,const float *x){
     for(int j=0;j<4;j++) s+=(float)(signed char)(g.lo>>(8*j))*x[j]+(float)(signed char)(g.hi>>(8*j))*x[4+j];
     return g.d*s;
 }
+static __device__ const signed char NC_FP4[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+DEVICE float nc_e8m0(byte e){
+    return e==0?__uint_as_float(0x00400000u):__uint_as_float((unsigned)e<<23);
+}
+DEVICE float nc_dot8_mxfp4(const byte *blk,int il,float4 xlo,float4 xhi){
+    float d=nc_e8m0(__ldg(blk))*0.5f;
+    const byte *q=blk+1+4*il;
+    byte b0=__ldg(q), b1=__ldg(q+1), b2=__ldg(q+2), b3=__ldg(q+3);
+    float s=(float)NC_FP4[b0&15]*xlo.x+(float)NC_FP4[b0>>4]*xhi.x
+           +(float)NC_FP4[b1&15]*xlo.y+(float)NC_FP4[b1>>4]*xhi.y
+           +(float)NC_FP4[b2&15]*xlo.z+(float)NC_FP4[b2>>4]*xhi.z
+           +(float)NC_FP4[b3&15]*xlo.w+(float)NC_FP4[b3>>4]*xhi.w;
+    return d*s;
+}
 // Rows per warp in the expert kernels: the input slice is loaded once for all.
 #define NC_ROWS 4
-// h[e] = relu2(up_e . latent) for the routed experts: IQ2_S rows of 768.
+// h[e] = relu2(up_e . latent) for the routed experts: IQ2_S (22) or MXFP4 (39) rows of 768.
 // Grid (4096/32, 10) of 8 warps.
-KERNEL nc_exp_up(const float *x,const byte *gpu,const byte *stage,int split,const int *ids,float *h){
+KERNEL nc_exp_up(const float *x,const byte *gpu,const byte *stage,int split,int kind,const int *ids,float *h){
     int r0=(B*8+T/32)*NC_ROWS, lane=T%32, e=ids[blockIdx.y];
-    const byte *rows=nc_expert(gpu,stage,split,e,(size_t)4096*NC_UP_ROW)+(size_t)r0*NC_UP_ROW;
     float acc[NC_ROWS]={};
-    #pragma unroll
-    for(int m=0;m<3;m++){
-        const float *xm=x+256*m+8*lane;
+    if(kind==39){
+        const int row=24*17;
+        const byte *rows=nc_expert(gpu,stage,split,e,(size_t)4096*row)+(size_t)r0*row;
+        int ib=lane>>2, il=lane&3;
         #pragma unroll
-        for(int k=0;k<NC_ROWS;k++) acc[k]+=nc_dot8(iq2s_group(rows+k*NC_UP_ROW+82*m,lane),xm);
+        for(int m=0;m<3;m++){
+            const float *xp=x+256*m+32*ib+4*il;
+            float4 xlo=*(const float4*)xp, xhi=*(const float4*)(xp+16);
+            #pragma unroll
+            for(int k=0;k<NC_ROWS;k++) acc[k]+=nc_dot8_mxfp4(rows+k*row+(8*m+ib)*17,il,xlo,xhi);
+        }
+    }else{
+        const byte *rows=nc_expert(gpu,stage,split,e,(size_t)4096*NC_UP_ROW)+(size_t)r0*NC_UP_ROW;
+        #pragma unroll
+        for(int m=0;m<3;m++){
+            const float *xm=x+256*m+8*lane;
+            #pragma unroll
+            for(int k=0;k<NC_ROWS;k++) acc[k]+=nc_dot8(iq2s_group(rows+k*NC_UP_ROW+82*m,lane),xm);
+        }
     }
     #pragma unroll
     for(int k=0;k<NC_ROWS;k++){
@@ -329,20 +379,32 @@ KERNEL nc_exp_up(const float *x,const byte *gpu,const byte *stage,int split,cons
         if(lane==0) h[blockIdx.y*4096+r0+k]=nc_relu2(v);
     }
 }
-// y[e] = down_e . h[e]: IQ2_S (22) or IQ3_S (21) rows of 4096.
+// y[e] = down_e . h[e]: IQ2_S (22), IQ3_S (21), or MXFP4 (39) rows of 4096.
 // Grid (768/32, 10) of 8 warps.
 KERNEL nc_exp_down(const float *h,const byte *gpu,const byte *stage,int split,int kind,const int *ids,float *y){
     int r0=(B*8+T/32)*NC_ROWS, lane=T%32, e=ids[blockIdx.y];
-    int size=kind==22?82:110;
-    const byte *rows=nc_expert(gpu,stage,split,e,(size_t)768*16*size)+(size_t)r0*16*size;
     const float *x=h+blockIdx.y*4096;
     float acc[NC_ROWS]={};
-    for(int m=0;m<16;m++){
-        const float *xm=x+256*m+8*lane;
-        #pragma unroll
-        for(int k=0;k<NC_ROWS;k++){
-            const byte *blk=rows+(k*16+m)*size;
-            acc[k]+=nc_dot8(kind==22?iq2s_group(blk,lane):iq3s_group(blk,lane),xm);
+    if(kind==39){
+        const int row=128*17;
+        const byte *rows=nc_expert(gpu,stage,split,e,(size_t)768*row)+(size_t)r0*row;
+        int ib=lane>>2, il=lane&3;
+        for(int m=0;m<16;m++){
+            const float *xp=x+256*m+32*ib+4*il;
+            float4 xlo=*(const float4*)xp, xhi=*(const float4*)(xp+16);
+            #pragma unroll
+            for(int k=0;k<NC_ROWS;k++) acc[k]+=nc_dot8_mxfp4(rows+k*row+(8*m+ib)*17,il,xlo,xhi);
+        }
+    }else{
+        int size=kind==22?82:110;
+        const byte *rows=nc_expert(gpu,stage,split,e,(size_t)768*16*size)+(size_t)r0*16*size;
+        for(int m=0;m<16;m++){
+            const float *xm=x+256*m+8*lane;
+            #pragma unroll
+            for(int k=0;k<NC_ROWS;k++){
+                const byte *blk=rows+(k*16+m)*size;
+                acc[k]+=nc_dot8(kind==22?iq2s_group(blk,lane):iq3s_group(blk,lane),xm);
+            }
         }
     }
     #pragma unroll

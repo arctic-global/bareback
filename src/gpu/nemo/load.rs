@@ -8,8 +8,9 @@ use cudarc::driver::DevicePtr;
 use half::f16;
 
 // VRAM left free after loading, for the driver and other programs.
-const RESERVE: usize = 1536 << 20;
-const KERNELS: [&str; 23] = [
+const RESERVE: usize = 1024 << 20;
+const KERNELS: [&str; 25] = [
+    "nc_embed_q8",
     "nc_repack_q8",
     "nc_read",
     "nc_write",
@@ -33,6 +34,7 @@ const KERNELS: [&str; 23] = [
     "nc_exp_down",
     "nc_moe_mix",
     "nc_argmax",
+    "mg_top",
 ];
 
 struct Store {
@@ -40,6 +42,10 @@ struct Store {
     stream: Arc<CudaStream>,
     // Mapped pointers of the RAM halves of expert tensors.
     host: HashMap<String, u64>,
+    // Per-layer mmap fallback staging context pointer (0 when pinned).
+    mmap_stages: HashMap<usize, usize>,
+    bounce_up: u64,
+    bounce_down: u64,
 }
 
 impl Store {
@@ -79,42 +85,98 @@ impl Alloc {
     }
 }
 
+struct Shards {
+    files: Vec<FileMap>,
+    index: HashMap<String, usize>,
+}
+
+impl Shards {
+    fn open(first: FileMap) -> Result<Self> {
+        let count = first
+            .meta
+            .get("split.count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize;
+        let mut files = vec![first];
+        if count > 1 {
+            let base = files[0].path.to_string_lossy().into_owned();
+            ensure!(
+                base.contains("-00001-of-"),
+                "split GGUF must be opened from shard 1 (-00001-of-)"
+            );
+            for i in 2..=count {
+                let p = base.replace("-00001-of-", &format!("-{i:05}-of-"));
+                files.push(FileMap::open(&p)?);
+            }
+        }
+        let mut index = HashMap::new();
+        for (s, f) in files.iter().enumerate() {
+            for name in f.tensors.keys() {
+                index.insert(name.clone(), s);
+            }
+        }
+        Ok(Self { files, index })
+    }
+    fn contains(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+    fn get(&self, name: &str) -> (usize, &Tensor) {
+        let s = self.index[name];
+        (s, &self.files[s].tensors[name])
+    }
+    fn iter(&self) -> impl Iterator<Item = (&String, usize, &Tensor)> {
+        self.files
+            .iter()
+            .enumerate()
+            .flat_map(|(s, f)| f.tensors.iter().map(move |(n, t)| (n, s, t)))
+    }
+}
+
 fn is_expert(name: &str) -> bool {
     name.ends_with("_exps.weight")
 }
 
 fn upload(
-    file: &FileMap,
+    shards: &Shards,
     stream: &Arc<CudaStream>,
-    mut items: Vec<(String, usize, usize)>,
+    items: Vec<(usize, String, usize, usize)>,
 ) -> Result<HashMap<String, CudaSlice<u8>>> {
-    if items.is_empty() {
-        return Ok(HashMap::new());
+    let mut by_shard: Vec<Vec<(String, usize, usize)>> =
+        (0..shards.files.len()).map(|_| Vec::new()).collect();
+    for (s, n, o, l) in items {
+        by_shard[s].push((n, o, l));
     }
-    items.sort_by_key(|i| i.1);
-    let refs: Vec<_> = items.iter().map(|(n, o, l)| (n, *o, *l)).collect();
-    vmm::upload_unbuffered(&file.path, &refs, stream)
+    let mut out = HashMap::new();
+    for (s, mut list) in by_shard.into_iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        list.sort_by_key(|i| i.1);
+        let refs: Vec<_> = list.iter().map(|(n, o, l)| (n, *o, *l)).collect();
+        out.extend(vmm::upload_unbuffered(&shards.files[s].path, &refs, stream)?);
+    }
+    Ok(out)
 }
 
 // Everything except the embedding (read on the CPU), the experts, the Q8_0
 // matrices and the FP16 stream mixes (all three converted below).
-fn dense_items(file: &FileMap) -> Vec<(String, usize, usize)> {
-    file.tensors
+fn dense_items(shards: &Shards) -> Vec<(usize, String, usize, usize)> {
+    shards
         .iter()
-        .filter(|(n, t)| {
+        .filter(|(n, _, t)| {
             *n != "token_embd.weight" && !is_expert(n) && !n.ends_with("_mix.weight") && t.kind != 8
         })
-        .map(|(n, t)| (n.clone(), t.offset, t.len))
+        .map(|(n, s, t)| (s, n.clone(), t.offset, t.len))
         .collect()
 }
 
 // Q8_0 matrices by buffer name. Matrices with the same input are stacked by
 // rows under one name, so one launch computes them all.
-fn q8_groups(file: &FileMap, layers: usize) -> Vec<(String, Vec<String>)> {
+fn q8_groups(shards: &Shards, layers: usize) -> Vec<(String, Vec<String>)> {
     let mut groups = Vec::new();
     let mut stacked = std::collections::HashSet::new();
     for i in 0..layers {
-        let (parts, key) = if file.tensors.contains_key(&format!("blk.{i}.ssm_a.weight")) {
+        let (parts, key) = if shards.contains(&format!("blk.{i}.ssm_a.weight")) {
             (&GDP_IN[..], "gdp_in")
         } else {
             (&MQA_IN[..], "mqa_in")
@@ -126,7 +188,7 @@ fn q8_groups(file: &FileMap, layers: usize) -> Vec<(String, Vec<String>)> {
         stacked.extend(names.iter().cloned());
         groups.push((format!("blk.{i}.{key}"), names));
     }
-    for (name, t) in &file.tensors {
+    for (name, _, t) in shards.iter() {
         if t.kind == 8 && name != "token_embd.weight" && !stacked.contains(name) {
             groups.push((name.clone(), vec![name.clone()]));
         }
@@ -137,32 +199,39 @@ fn q8_groups(file: &FileMap, layers: usize) -> Vec<(String, Vec<String>)> {
 // The Q8_0 matrices, read raw into one temporary buffer and repacked from it
 // into their own buffers as quants, then scales: the layout nc_mv_q8 reads.
 // The temporary is one allocation, so the driver gets it back whole.
-fn upload_q8(file: &FileMap, f: &CudaFunction, store: &mut Store, layers: usize) -> Result<()> {
-    let groups = q8_groups(file, layers);
+fn upload_q8(shards: &Shards, f: &CudaFunction, store: &mut Store, layers: usize) -> Result<()> {
+    let groups = q8_groups(shards, layers);
     let total: usize = groups
         .iter()
         .flat_map(|g| &g.1)
-        .map(|n| file.tensors[n].len)
+        .map(|n| shards.get(n).1.len)
         .sum();
     let stream = store.stream.clone();
     let raw = unsafe { stream.alloc::<u8>(total) }?;
     let base = raw.device_ptr(&stream).0;
-    let (mut ranges, mut at) = (Vec::new(), 0);
+    let mut by_shard: Vec<Vec<(usize, usize, u64)>> =
+        (0..shards.files.len()).map(|_| Vec::new()).collect();
+    let mut at = 0;
     let mut placed = Vec::with_capacity(groups.len());
     for (key, names) in groups {
-        let cols = file.tensors[&names[0]].dims[0];
+        let cols = shards.get(&names[0]).1.dims[0];
         let (start, mut rows) = (at, 0);
         for name in &names {
-            let t = &file.tensors[name];
+            let (s, t) = shards.get(name);
             ensure!(t.dims[0] == cols, "{name} has other columns");
             rows += t.dims[1..].iter().product::<usize>();
-            ranges.push((t.offset, t.offset + t.len, base + at as u64));
+            by_shard[s].push((t.offset, t.offset + t.len, base + at as u64));
             at += t.len;
         }
         placed.push((key, start, at - start, rows, cols));
     }
-    ranges.sort_by_key(|r| r.0);
-    vmm::read_to_device(&file.path, &ranges, &stream)?;
+    for (s, mut ranges) in by_shard.into_iter().enumerate() {
+        if ranges.is_empty() {
+            continue;
+        }
+        ranges.sort_by_key(|r| r.0);
+        vmm::read_to_device(&shards.files[s].path, &ranges, &stream)?;
+    }
     for (key, start, len, rows, cols) in placed {
         let mut dst = unsafe { stream.alloc::<u8>(len) }?;
         let (src, rows, cols) = (base + start as u64, rows as i32, cols as i32);
@@ -180,14 +249,10 @@ fn upload_q8(file: &FileMap, f: &CudaFunction, store: &mut Store, layers: usize)
     vmm::release_pool(&stream)
 }
 
-fn upload_mixes(file: &FileMap, store: &mut Store) -> Result<()> {
-    for (name, t) in file
-        .tensors
-        .iter()
-        .filter(|(n, _)| n.ends_with("_mix.weight"))
-    {
+fn upload_mixes(shards: &Shards, store: &mut Store) -> Result<()> {
+    for (name, s, t) in shards.iter().filter(|(n, _, _)| n.ends_with("_mix.weight")) {
         ensure!(t.kind == 1, "{name} is not FP16");
-        let mix: Vec<u8> = file.data[t.offset..][..18]
+        let mix: Vec<u8> = shards.files[s].data[t.offset..][..18]
             .as_chunks::<2>()
             .0
             .iter()
@@ -201,26 +266,27 @@ fn upload_mixes(file: &FileMap, store: &mut Store) -> Result<()> {
 }
 
 fn expert_bytes(t: &Tensor) -> Result<usize> {
-    let block = match t.kind {
-        21 => 110,
-        22 => 82,
+    let (group, block) = match t.kind {
+        21 => (256, 110),
+        22 => (256, 82),
+        39 => (32, 17),
         k => anyhow::bail!("unsupported expert type {k}"),
     };
-    ensure!(t.dims.len() >= 3 && t.dims[2] == EXPERTS && t.dims[0].is_multiple_of(256));
-    Ok(t.dims[0] / 256 * block * t.dims[1])
+    ensure!(t.dims.len() >= 3 && t.dims[2] == EXPERTS && t.dims[0].is_multiple_of(group));
+    Ok(t.dims[0] / group * block * t.dims[1])
 }
 
-fn experts(file: &FileMap) -> Result<Vec<(&String, &Tensor, usize)>> {
-    file.tensors
+fn experts(shards: &Shards) -> Result<Vec<(&String, usize, &Tensor, usize)>> {
+    shards
         .iter()
-        .filter(|(n, _)| is_expert(n))
-        .map(|(n, t)| Ok((n, t, expert_bytes(t)?)))
+        .filter(|(n, _, _)| is_expert(n))
+        .map(|(n, s, t)| Ok((n, s, t, expert_bytes(t)?)))
         .collect()
 }
 
 // Experts per layer that fit in the free VRAM, the same count in every layer.
-fn expert_split(file: &FileMap) -> Result<usize> {
-    let per: usize = experts(file)?.iter().map(|e| e.2).sum();
+fn expert_split(shards: &Shards) -> Result<usize> {
+    let per: usize = experts(shards)?.iter().map(|e| e.3).sum();
     let (free, _) = cudarc::driver::result::mem_get_info()?;
     Ok((free.saturating_sub(RESERVE) / per).min(EXPERTS))
 }
@@ -233,40 +299,159 @@ fn layer_of(name: &str) -> Result<usize> {
 // The experts in slots [0, split) of each layer's order, read straight from
 // the file into one VRAM buffer per tensor.
 fn device_experts(
-    file: &FileMap,
+    shards: &Shards,
     stream: &Arc<CudaStream>,
     split: usize,
     orders: &[Vec<usize>],
 ) -> Result<HashMap<String, CudaSlice<u8>>> {
-    let (mut out, mut ranges) = (HashMap::new(), Vec::new());
-    for (name, t, bytes) in experts(file)? {
+    let mut out = HashMap::new();
+    let mut by_shard: Vec<Vec<(usize, usize, u64)>> =
+        (0..shards.files.len()).map(|_| Vec::new()).collect();
+    for (name, s, t, bytes) in experts(shards)? {
         let dev = unsafe { stream.alloc::<u8>(split * bytes) }?;
         let base = dev.device_ptr(stream).0;
         for (slot, &e) in orders[layer_of(name)?][..split].iter().enumerate() {
             let lo = t.offset + e * bytes;
-            ranges.push((lo, lo + bytes, base + (slot * bytes) as u64));
+            by_shard[s].push((lo, lo + bytes, base + (slot * bytes) as u64));
         }
         out.insert(name.clone(), dev);
     }
-    ranges.sort_by_key(|r| r.0);
-    vmm::read_to_device(&file.path, &ranges, stream)?;
+    for (s, mut ranges) in by_shard.into_iter().enumerate() {
+        if ranges.is_empty() {
+            continue;
+        }
+        ranges.sort_by_key(|r| r.0);
+        vmm::read_to_device(&shards.files[s].path, &ranges, stream)?;
+    }
     Ok(out)
 }
 
-// Mapped pointers by tensor name, and the pinned buffers behind them.
-type HostExperts = (HashMap<String, u64>, Vec<PinnedBuf<u8>>);
+// Pin up to 15 GiB of host experts (falling back cleanly if Windows WDDM hits its limit sooner).
+const MAX_PINNED_HOST: usize = 15 << 30;
 
-// The experts in slots [split, EXPERTS), in slot order.
-fn host_experts(file: &FileMap, split: usize, orders: &[Vec<usize>]) -> Result<HostExperts> {
-    let (mut ptrs, mut bufs) = (HashMap::new(), Vec::new());
-    for (name, t, bytes) in experts(file)? {
-        let order = &orders[layer_of(name)?][split..];
-        let mut buf = PinnedBuf::<u8>::new(order.len() * bytes)?;
-        gather_parallel(&file.data[t.offset..], bytes, order, buf.as_mut_slice());
-        ptrs.insert(name.clone(), buf.mapped()?);
-        bufs.push(buf);
+struct HostLoad {
+    ptrs: HashMap<String, u64>,
+    bufs: Vec<PinnedBuf<u8>>,
+    stages: Vec<Box<MmapStage>>,
+    stage_ptrs: HashMap<usize, usize>,
+    bounce_up: u64,
+    bounce_down: u64,
+}
+
+// The experts in slots [split, EXPERTS), pinned up to MAX_PINNED_HOST and
+// mmap-staged via a shared pinned bounce buffer for any remaining layers.
+fn host_experts(shards: &Shards, split: usize, orders: &[Vec<usize>]) -> Result<HostLoad> {
+    let mut ptrs = HashMap::new();
+    let mut bufs = Vec::new();
+    let mut stages = Vec::new();
+    let mut stage_ptrs = HashMap::new();
+
+    let mut by_layer: std::collections::BTreeMap<
+        usize,
+        (
+            Option<(String, usize, &Tensor, usize)>,
+            Option<(String, usize, &Tensor, usize)>,
+        ),
+    > = std::collections::BTreeMap::new();
+    for (name, s, t, bytes) in experts(shards)? {
+        let l = layer_of(name)?;
+        let entry = by_layer.entry(l).or_default();
+        if name.ends_with("ffn_up_exps.weight") {
+            entry.0 = Some((name.clone(), s, t, bytes));
+        } else {
+            entry.1 = Some((name.clone(), s, t, bytes));
+        }
     }
-    Ok((ptrs, bufs))
+
+    let mut pinned_bytes = 0usize;
+    let mut ids_host_ptr: *mut i32 = std::ptr::null_mut();
+    let mut bounce_up_ptr: *mut u8 = std::ptr::null_mut();
+    let mut bounce_down_ptr: *mut u8 = std::ptr::null_mut();
+    let mut bounce_up_dev = 0u64;
+    let mut bounce_down_dev = 0u64;
+    let mut mmap_layers = 0usize;
+
+    for (l, (up_opt, down_opt)) in by_layer {
+        let (up_name, up_s, up_t, up_b) = up_opt.context("missing up experts")?;
+        let (dn_name, dn_s, dn_t, dn_b) = down_opt.context("missing down experts")?;
+        let order = &orders[l][split..];
+        let need = order.len() * (up_b + dn_b);
+
+        let pinned = if pinned_bytes + need <= MAX_PINNED_HOST {
+            match (
+                PinnedBuf::<u8>::new(order.len() * up_b),
+                PinnedBuf::<u8>::new(order.len() * dn_b),
+            ) {
+                (Ok(mut b_up), Ok(mut b_dn)) => {
+                    gather_parallel(
+                        &shards.files[up_s].data[up_t.offset..],
+                        up_b,
+                        order,
+                        b_up.as_mut_slice(),
+                    );
+                    gather_parallel(
+                        &shards.files[dn_s].data[dn_t.offset..],
+                        dn_b,
+                        order,
+                        b_dn.as_mut_slice(),
+                    );
+                    ptrs.insert(up_name, b_up.mapped()?);
+                    ptrs.insert(dn_name, b_dn.mapped()?);
+                    bufs.push(b_up);
+                    bufs.push(b_dn);
+                    pinned_bytes += need;
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if !pinned {
+            if ids_host_ptr.is_null() {
+                let mut ids_buf = PinnedBuf::<u8>::new(40)?;
+                ids_host_ptr = ids_buf.as_mut_slice().as_mut_ptr().cast();
+                let mut b_up = PinnedBuf::<u8>::new(10 * 4096 * 24 * 17)?;
+                bounce_up_ptr = b_up.as_mut_slice().as_mut_ptr();
+                bounce_up_dev = b_up.mapped()?;
+                let mut b_dn = PinnedBuf::<u8>::new(10 * 768 * 128 * 17)?;
+                bounce_down_ptr = b_dn.as_mut_slice().as_mut_ptr();
+                bounce_down_dev = b_dn.mapped()?;
+                bufs.push(ids_buf);
+                bufs.push(b_up);
+                bufs.push(b_dn);
+            }
+            let st = Box::new(MmapStage {
+                ids_host: ids_host_ptr,
+                split,
+                up_base: unsafe { shards.files[up_s].data.as_ptr().add(up_t.offset) },
+                up_bytes: up_b,
+                up_dst: bounce_up_ptr,
+                down_base: unsafe { shards.files[dn_s].data.as_ptr().add(dn_t.offset) },
+                down_bytes: dn_b,
+                down_dst: bounce_down_ptr,
+                order: order.to_vec().into_boxed_slice(),
+            });
+            stage_ptrs.insert(l, (&*st as *const MmapStage) as usize);
+            stages.push(st);
+            mmap_layers += 1;
+        }
+    }
+    if mmap_layers > 0 {
+        eprintln!(
+            "NemoChonk: {:.1} GiB pinned in RAM, {mmap_layers} MoE layers streamed via mmap bounce",
+            pinned_bytes as f64 / (1u64 << 30) as f64
+        );
+    }
+    Ok(HostLoad {
+        ptrs,
+        bufs,
+        stages,
+        stage_ptrs,
+        bounce_up: bounce_up_dev,
+        bounce_down: bounce_down_dev,
+    })
 }
 
 fn gather_parallel(src: &[u8], bytes: usize, order: &[usize], dst: &mut [u8]) {
@@ -319,12 +504,20 @@ fn scratch(a: &mut Alloc) -> Result<Scratch> {
         hidden: a.floats(10 * 4096)?,
         eout: a.floats(10 * 768)?,
         routed: a.floats(768)?,
-        stage: a.bytes(10 * 768 * 16 * 110)?,
-        stage_up: a.bytes(10 * 4096 * 246)?,
+        stage: a.bytes(10 * 768 * 128 * 17)?,
+        stage_up: a.bytes(10 * 4096 * 24 * 17)?,
         wide: a.floats(12288)?,
         logits: a.floats(VOCAB)?,
         best: a.floats(1)?,
-        pos: a.floats(1)?,
+        params: a.floats(SAMPLE_PARAMS)?,
+        top_tiles: a.bytes(TOP_TILES * SAMPLE_K * 8)?,
+        top_mid: a.bytes(TOP_MID * SAMPLE_K * 8)?,
+        ranked: a.bytes(SAMPLE_K * 8)?,
+        pos: {
+            let p = a.bytes(PIN_IN_STRIDE)?;
+            p
+        },
+        embd_row: 0,
     })
 }
 
@@ -334,9 +527,9 @@ enum State {
     Mqa(u64, u64, u64),
 }
 
-fn state(file: &FileMap, a: &mut Alloc, i: usize) -> Result<State> {
+fn state(shards: &Shards, a: &mut Alloc, i: usize) -> Result<State> {
     Ok(
-        if file.tensors.contains_key(&format!("blk.{i}.ssm_a.weight")) {
+        if shards.contains(&format!("blk.{i}.ssm_a.weight")) {
             State::Gdp(a.floats(3 * 16896)?, a.floats(24 * 64 * 128)?)
         } else {
             State::Mqa(
@@ -388,8 +581,8 @@ fn mqa(w: &Store, i: usize, keys: u64, values: u64, index: u64) -> Result<Mqa> {
     })
 }
 
-fn expert_tensor(file: &FileMap, w: &Store, split: usize, name: &str) -> Result<Experts> {
-    let t = &file.tensors[name];
+fn expert_tensor(shards: &Shards, w: &Store, split: usize, name: &str) -> Result<Experts> {
+    let (_, t) = shards.get(name);
     Ok(Experts {
         gpu: if split > 0 { w.get(name)? } else { 0 },
         host: w.host.get(name).copied().unwrap_or_default(),
@@ -398,9 +591,9 @@ fn expert_tensor(file: &FileMap, w: &Store, split: usize, name: &str) -> Result<
     })
 }
 
-fn moe(file: &FileMap, w: &Store, p: &Placement, i: usize) -> Result<Moe> {
+fn moe(shards: &Shards, w: &Store, p: &Placement, i: usize) -> Result<Moe> {
     let g = |n: &str| w.layer(i, n);
-    let e = |n: &str| expert_tensor(file, w, p.split, &format!("blk.{i}.{n}"));
+    let e = |n: &str| expert_tensor(shards, w, p.split, &format!("blk.{i}.{n}"));
     let (slot, count) = p.layer(i);
     Ok(Moe {
         slot,
@@ -414,23 +607,20 @@ fn moe(file: &FileMap, w: &Store, p: &Placement, i: usize) -> Result<Moe> {
         routed_norm: g("ffn_routed_norm.weight")?,
         up: e("ffn_up_exps.weight")?,
         down: e("ffn_down_exps.weight")?,
+        mmap_stage: w.mmap_stages.get(&i).copied().unwrap_or(0),
+        bounce_up: w.bounce_up,
+        bounce_down: w.bounce_down,
         shared_up: g("ffn_up_shexp.weight")?,
         shared_down: g("ffn_down_shexp.weight")?,
     })
 }
 
-fn ffn(file: &FileMap, w: &Store, p: &Placement, i: usize) -> Result<Option<(Mix, Ffn)>> {
-    if !file
-        .tensors
-        .contains_key(&format!("blk.{i}.ffn_norm.weight"))
-    {
+fn ffn(shards: &Shards, w: &Store, p: &Placement, i: usize) -> Result<Option<(Mix, Ffn)>> {
+    if !shards.contains(&format!("blk.{i}.ffn_norm.weight")) {
         return Ok(None);
     }
-    let kind = if file
-        .tensors
-        .contains_key(&format!("blk.{i}.ffn_up_exps.weight"))
-    {
-        Ffn::Moe(moe(file, w, p, i)?)
+    let kind = if shards.contains(&format!("blk.{i}.ffn_up_exps.weight")) {
+        Ffn::Moe(moe(shards, w, p, i)?)
     } else {
         Ffn::Dense {
             up: w.layer(i, "ffn_up.weight")?,
@@ -440,7 +630,7 @@ fn ffn(file: &FileMap, w: &Store, p: &Placement, i: usize) -> Result<Option<(Mix
     Ok(Some((mix(w, i, "ffn", "ffn_norm.weight")?, kind)))
 }
 
-fn layer(file: &FileMap, w: &Store, p: &Placement, i: usize, state: &State) -> Result<Layer> {
+fn layer(shards: &Shards, w: &Store, p: &Placement, i: usize, state: &State) -> Result<Layer> {
     let mixer = match *state {
         State::Gdp(conv, s) => Mixer::Gdp(gdp(w, i, conv, s)?),
         State::Mqa(k, v, x) => Mixer::Mqa(mqa(w, i, k, v, x)?),
@@ -448,40 +638,45 @@ fn layer(file: &FileMap, w: &Store, p: &Placement, i: usize, state: &State) -> R
     Ok(Layer {
         attn: mix(w, i, "attn", "attn_norm.weight")?,
         mixer,
-        ffn: ffn(file, w, p, i)?,
+        ffn: ffn(shards, w, p, i)?,
     })
 }
 
 impl Nemo {
     pub fn load(file: FileMap) -> Result<Self> {
+        let shards = Shards::open(file)?;
         let (stream, module) = crate::gpu::compile()?;
         let funcs = KERNELS
             .iter()
             .map(|&n| Ok((n, module.load_function(n)?)))
             .collect::<Result<HashMap<_, _>>>()?;
-        let map = upload(&file, &stream, dense_items(&file))?;
+        let map = upload(&shards, &stream, dense_items(&shards))?;
         let mut store = Store {
             map,
             stream: stream.clone(),
             host: HashMap::new(),
+            mmap_stages: HashMap::new(),
+            bounce_up: 0,
+            bounce_down: 0,
         };
-        upload_mixes(&file, &mut store)?;
+        upload_mixes(&shards, &mut store)?;
         let mut alloc = Alloc {
             stream: stream.clone(),
             keep: Vec::new(),
         };
-        let s = scratch(&mut alloc)?;
-        let count = file.meta["nemochonk.block_count"]
+        let mut s = scratch(&mut alloc)?;
+        s.embd_row = s.pos + 4;
+        let count = shards.files[0].meta["nemochonk.block_count"]
             .as_u64()
             .context("block_count")? as usize;
-        upload_q8(&file, &funcs["nc_repack_q8"], &mut store, count)?;
+        upload_q8(&shards, &funcs["nc_repack_q8"], &mut store, count)?;
         let states = (0..count)
-            .map(|i| state(&file, &mut alloc, i))
+            .map(|i| state(&shards, &mut alloc, i))
             .collect::<Result<Vec<_>>>()?;
-        let path = usage::counts_path(&file.path);
+        let path = usage::counts_path(&shards.files[0].path);
         let counts = usage::read_counts(&path, count);
         let orders: Vec<_> = counts.chunks(EXPERTS).map(usage::order).collect();
-        let (split, host) = Self::load_experts(&file, &mut store, &counts, &orders)?;
+        let (split, host, stages) = Self::load_experts(&shards, &mut store, &counts, &orders)?;
         let place = Placement {
             split,
             slots: alloc.words(&usage::slots(&orders))?,
@@ -489,7 +684,7 @@ impl Nemo {
         };
         let layers = (0..count)
             .zip(&states)
-            .map(|(i, st)| layer(&file, &store, &place, i, st))
+            .map(|(i, st)| layer(&shards, &store, &place, i, st))
             .collect::<Result<Vec<_>>>()?;
         let head = Mix {
             read: store.get("hc_head_read.weight")?,
@@ -501,40 +696,57 @@ impl Nemo {
             State::Gdp(conv, s) => Some([(conv, 3 * 16896 * 4), (s, 24 * 64 * 128 * 4)]),
             State::Mqa(..) => None,
         });
+        let embd = shards.files[0]
+            .tensors
+            .get("token_embd.weight")
+            .context("token_embd.weight not in shard 1")?
+            .offset;
+        let scale = shards.files[0].meta["nemochonk.expert_weights_scale"]
+            .as_f64()
+            .context("expert_weights_scale")? as f32;
         stream.synchronize()?;
+        let mut files = shards.files.into_iter();
+        let file = files.next().unwrap();
+        let extra_files: Vec<FileMap> = files.collect();
         let mut nemo = Self {
             funcs,
-            embd: file.tensors["token_embd.weight"].offset,
-            scale: file.meta["nemochonk.expert_weights_scale"]
-                .as_f64()
-                .context("expert_weights_scale")? as f32,
+            embd,
+            scale,
             output: store.get("output.weight")?,
             states: recurrent.flatten().collect(),
             layers,
             head,
             s,
+            pin_in: PinnedBuf::new(8 * PIN_IN_STRIDE)?,
+            pin_slot: 0,
+            pin_params: PinnedBuf::new(SAMPLE_PARAMS)?,
+            pin_out: Mutex::new(PinnedBuf::new(2 * SAMPLE_K)?),
             split,
             usage: Usage::new(path, place.counts, count),
             history: Vec::new(),
             graphs: Vec::new(),
+            prefill_graphs: Vec::new(),
             _device: store.map.into_values().chain(alloc.keep).collect(),
             _host: host,
+            _stages: stages,
+            _extra_files: extra_files,
             _module: module,
             stream,
             file,
         };
-        nemo.graphs = vec![nemo.record(false)?, nemo.record(true)?];
+        nemo.graphs = vec![nemo.record(false, true)?, nemo.record(true, true)?];
+        nemo.prefill_graphs = vec![nemo.record(false, false)?, nemo.record(true, false)?];
         Ok(nemo)
     }
 
     fn load_experts(
-        file: &FileMap,
+        shards: &Shards,
         store: &mut Store,
         counts: &[u32],
         orders: &[Vec<usize>],
-    ) -> Result<(usize, Vec<PinnedBuf<u8>>)> {
-        let split = expert_split(file)?;
-        let in_ram: usize = experts(file)?.iter().map(|e| e.2 * (EXPERTS - split)).sum();
+    ) -> Result<(usize, Vec<PinnedBuf<u8>>, Vec<Box<MmapStage>>)> {
+        let split = expert_split(shards)?;
+        let in_ram: usize = experts(shards)?.iter().map(|e| e.3 * (EXPERTS - split)).sum();
         eprintln!(
             "NemoChonk: {split} of {EXPERTS} experts per layer in VRAM, {:.1} GiB in RAM",
             in_ram as f64 / (1u64 << 30) as f64
@@ -549,14 +761,17 @@ impl Nemo {
         if split > 0 {
             store
                 .map
-                .extend(device_experts(file, &store.stream, split, orders)?);
+                .extend(device_experts(shards, &store.stream, split, orders)?);
         }
-        let (ptrs, host) = if split < EXPERTS {
-            host_experts(file, split, orders)?
+        if split < EXPERTS {
+            let hl = host_experts(shards, split, orders)?;
+            store.host = hl.ptrs;
+            store.mmap_stages = hl.stage_ptrs;
+            store.bounce_up = hl.bounce_up;
+            store.bounce_down = hl.bounce_down;
+            Ok((split, hl.bufs, hl.stages))
         } else {
-            (HashMap::new(), Vec::new())
-        };
-        store.host = ptrs;
-        Ok((split, host))
+            Ok((split, Vec::new(), Vec::new()))
+        }
     }
 }
