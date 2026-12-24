@@ -3,9 +3,9 @@
 use crate::gguf::FileMap;
 use crate::gpu::vmm;
 use anyhow::{ensure, Context, Result};
-use cudarc::driver::{
-    CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaGraph, CudaSlice, CudaStream};
+#[cfg(test)]
+use cudarc::driver::{CudaModule, LaunchConfig, PushKernelArg};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -18,7 +18,7 @@ mod model;
 mod pass;
 
 // The longest context; less when VRAM is short.
-const MAX_CONTEXT: usize = 262_144;
+const MAX_CONTEXT: usize = 1_048_576;
 const MIN_CONTEXT: usize = 16_384;
 const EMBD: usize = 6656;
 const VOCAB: usize = 202_048;
@@ -47,6 +47,7 @@ const SAMPLE_PARAMS: usize = 3 + VOCAB / 32;
 const PROP_WORDS: usize = 17;
 const EPS: f32 = 1e-5;
 const Q4K: u32 = 12;
+const Q5K: u32 = 13;
 const Q6K: u32 = 14;
 // NVFP4 matrices of the drafter, repacked at load.
 const NVFP4: u32 = 4;
@@ -86,7 +87,11 @@ fn mm_shape(kind: u32, rows: usize, cols: usize, n: usize) -> MmShape {
     } else {
         (4 * SMS).div_ceil(blocks).min(cols / 256 / 4).max(1)
     };
-    let units = if kind == Q6K { 15 } else { 9 };
+    let units = match kind {
+        Q6K => 15,
+        Q5K => 11,
+        _ => 9,
+    };
     let positions = 8 * n.min(64).div_ceil(8);
     let n_split = if !wide && (n > 32 || (n > 16 && kind == NVFP4)) {
         2
@@ -161,7 +166,7 @@ struct Scratch {
 
 pub struct Muse {
     stream: Arc<CudaStream>,
-    funcs: HashMap<&'static str, CudaFunction>,
+    funcs: HashMap<&'static str, cudarc::driver::sys::CUfunction>,
     embd: Mat,
     context: usize,
     rope_base: f32,
@@ -184,7 +189,7 @@ pub struct Muse {
     // Block passes by width: 2, 4, 8, 16 and 32 positions, recorded on first use.
     blocks: [Option<CudaGraph>; 5],
     _device: Vec<CudaSlice<u8>>,
-    _module: Arc<CudaModule>,
+    _module: Arc<crate::gpu::RawModule>,
 }
 
 impl Muse {
@@ -199,26 +204,47 @@ impl Muse {
         smem: u32,
         args: &[Arg],
     ) -> Result<()> {
-        let f = self
+        let &f = self
             .funcs
             .get(name)
             .with_context(|| format!("kernel {name}"))?;
-        let mut call = self.stream.launch_builder(f);
-        for a in args {
-            match a {
-                Arg::P(p) => call.arg(p),
-                Arg::I(i) => call.arg(i),
-                Arg::F(x) => call.arg(x),
-            };
-        }
-        let config = LaunchConfig {
-            grid_dim: (grid.0 as u32, grid.1 as u32, grid.2 as u32),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: smem,
-        };
+        let use_pdl = matches!(
+            name,
+            "mg_norm_quant"
+                | "mg_quant"
+                | "mg_post_norm"
+                | "mg_logits"
+                | "mg_argmax"
+                | "mg_mv_q4k"
+                | "mg_mv_q5k"
+                | "mg_mv_q6k"
+                | "mg_mv4_q6k"
+                | "mg_glu_q4k"
+                | "mg_glu_q5k"
+                | "mg_glu_q6k"
+                | "mg_qkv"
+        );
+        let mut ptrs: Vec<*mut std::ffi::c_void> = args
+            .iter()
+            .map(|a| match a {
+                Arg::P(p) => (p as *const u64) as *mut std::ffi::c_void,
+                Arg::I(i) => (i as *const i32) as *mut std::ffi::c_void,
+                Arg::F(x) => (x as *const f32) as *mut std::ffi::c_void,
+            })
+            .collect();
         #[cfg(test)]
         let started = tests::profile_start(&self.stream)?;
-        unsafe { call.launch(config) }?;
+        unsafe {
+            crate::gpu::launch_raw(
+                f,
+                &self.stream,
+                (grid.0 as u32, grid.1 as u32, grid.2 as u32),
+                (block, 1, 1),
+                smem,
+                &mut ptrs,
+                use_pdl,
+            )
+        }?;
         #[cfg(test)]
         tests::profile_end(&self.stream, name, grid, started)?;
         Ok(())
@@ -226,9 +252,19 @@ impl Muse {
 }
 
 // Lets a batched matrix kernel use more than the default 48 KiB of shared memory.
-fn allow_large_smem(f: &CudaFunction) -> Result<()> {
-    use cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-    f.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 << 10)?;
+fn allow_large_smem(f: cudarc::driver::sys::CUfunction) -> Result<()> {
+    use cudarc::driver::sys::{
+        cuFuncSetAttribute,
+        CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CUresult,
+    };
+    let res = unsafe {
+        cuFuncSetAttribute(
+            f,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            96 << 10,
+        )
+    };
+    ensure!(res == CUresult::CUDA_SUCCESS, "cuFuncSetAttribute: {res:?}");
     Ok(())
 }
 

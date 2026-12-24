@@ -9,18 +9,29 @@ use half::f16;
 
 // VRAM left free after loading, for the driver and other programs.
 const RESERVE: usize = 1024 << 20;
-const KERNELS: [&str; 25] = [
+const KERNELS: [&str; 41] = [
     "nc_embed_q8",
+    "nc_embed_q8_batch",
     "nc_repack_q8",
+    "nc_quant_q8",
     "nc_read",
+    "nc_read_batch",
     "nc_write",
+    "nc_write_batch",
     "nc_mv_q8",
+    "nc_mv_q8_dp4a",
+    "nc_mm_q8_dp4a",
     "nc_mv_f32",
+    "nc_mm_f32",
     "nc_act",
     "nc_cache",
+    "nc_cache_fp4",
     "nc_conv",
+    "nc_conv_batch",
     "nc_gdp",
+    "nc_gdp_batch",
     "nc_gdp_norm",
+    "nc_gdp_norm_batch",
     "nc_layernorm",
     "nc_index_scores",
     "nc_topk",
@@ -29,11 +40,16 @@ const KERNELS: [&str; 25] = [
     "nc_attn_values",
     "nc_attn_reduce",
     "nc_route",
+    "nc_route_batch",
     "nc_stage",
     "nc_exp_up",
+    "nc_exp_up_batch",
     "nc_exp_down",
+    "nc_exp_down_batch",
     "nc_moe_mix",
+    "nc_moe_mix_batch",
     "nc_argmax",
+    "nc_argmax_batch",
     "mg_top",
 ];
 
@@ -42,10 +58,14 @@ struct Store {
     stream: Arc<CudaStream>,
     // Mapped pointers of the RAM halves of expert tensors.
     host: HashMap<String, u64>,
+    // Raw host mutable pointers for pinned RAM expert halves (for dynamic swapping).
+    host_mut: HashMap<String, *mut u8>,
     // Per-layer mmap fallback staging context pointer (0 when pinned).
     mmap_stages: HashMap<usize, usize>,
     bounce_up: u64,
     bounce_down: u64,
+    eout_cpu: u64,
+    cpu_mxfp4: bool,
 }
 
 impl Store {
@@ -199,7 +219,12 @@ fn q8_groups(shards: &Shards, layers: usize) -> Vec<(String, Vec<String>)> {
 // The Q8_0 matrices, read raw into one temporary buffer and repacked from it
 // into their own buffers as quants, then scales: the layout nc_mv_q8 reads.
 // The temporary is one allocation, so the driver gets it back whole.
-fn upload_q8(shards: &Shards, f: &CudaFunction, store: &mut Store, layers: usize) -> Result<()> {
+fn upload_q8(
+    shards: &Shards,
+    f: cudarc::driver::sys::CUfunction,
+    store: &mut Store,
+    layers: usize,
+) -> Result<()> {
     let groups = q8_groups(shards, layers);
     let total: usize = groups
         .iter()
@@ -233,16 +258,26 @@ fn upload_q8(shards: &Shards, f: &CudaFunction, store: &mut Store, layers: usize
         vmm::read_to_device(&shards.files[s].path, &ranges, &stream)?;
     }
     for (key, start, len, rows, cols) in placed {
-        let mut dst = unsafe { stream.alloc::<u8>(len) }?;
+        let dst = unsafe { stream.alloc::<u8>(len) }?;
+        let dst_ptr = dst.device_ptr(&stream).0;
         let (src, rows, cols) = (base + start as u64, rows as i32, cols as i32);
-        let mut call = stream.launch_builder(f);
-        call.arg(&src).arg(&mut dst).arg(&rows).arg(&cols);
-        let config = LaunchConfig {
-            grid_dim: ((len / 34).div_ceil(256) as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { call.launch(config) }?;
+        let mut params: [*mut std::ffi::c_void; 4] = [
+            (&src as *const u64) as *mut _,
+            (&dst_ptr as *const u64) as *mut _,
+            (&rows as *const i32) as *mut _,
+            (&cols as *const i32) as *mut _,
+        ];
+        unsafe {
+            crate::gpu::launch_raw(
+                f,
+                &stream,
+                ((len / 34).div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+                false,
+            )
+        }?;
         store.map.insert(key, dst);
     }
     drop(raw);
@@ -331,20 +366,26 @@ const MAX_PINNED_HOST: usize = 15 << 30;
 
 struct HostLoad {
     ptrs: HashMap<String, u64>,
+    host_mut: HashMap<String, *mut u8>,
     bufs: Vec<PinnedBuf<u8>>,
     stages: Vec<Box<MmapStage>>,
     stage_ptrs: HashMap<usize, usize>,
     bounce_up: u64,
     bounce_down: u64,
+    eout_cpu: u64,
+    cpu_mxfp4: bool,
 }
 
 // The experts in slots [split, EXPERTS), pinned up to MAX_PINNED_HOST and
-// mmap-staged via a shared pinned bounce buffer for any remaining layers.
+// mmap-staged via AVX-512 CPU execution (for MXFP4) or pinned bounce buffer.
 fn host_experts(shards: &Shards, split: usize, orders: &[Vec<usize>]) -> Result<HostLoad> {
     let mut ptrs = HashMap::new();
+    let mut host_mut = HashMap::new();
     let mut bufs = Vec::new();
     let mut stages = Vec::new();
     let mut stage_ptrs = HashMap::new();
+    let want_cpu_mxfp4 = std::env::var("BAREBACK_CPU_EXPERTS").as_deref() != Ok("0")
+        && cpu_mxfp4::has_avx512_vnni();
 
     let mut by_layer: std::collections::BTreeMap<
         usize,
@@ -365,11 +406,15 @@ fn host_experts(shards: &Shards, split: usize, orders: &[Vec<usize>]) -> Result<
 
     let mut pinned_bytes = 0usize;
     let mut ids_host_ptr: *mut i32 = std::ptr::null_mut();
+    let mut latent_host_ptr: *mut f32 = std::ptr::null_mut();
+    let mut eout_host_ptr: *mut f32 = std::ptr::null_mut();
+    let mut eout_cpu_dev = 0u64;
     let mut bounce_up_ptr: *mut u8 = std::ptr::null_mut();
     let mut bounce_down_ptr: *mut u8 = std::ptr::null_mut();
     let mut bounce_up_dev = 0u64;
     let mut bounce_down_dev = 0u64;
     let mut mmap_layers = 0usize;
+    let mut any_cpu_mxfp4 = false;
 
     for (l, (up_opt, down_opt)) in by_layer {
         let (up_name, up_s, up_t, up_b) = up_opt.context("missing up experts")?;
@@ -395,8 +440,10 @@ fn host_experts(shards: &Shards, split: usize, orders: &[Vec<usize>]) -> Result<
                         order,
                         b_dn.as_mut_slice(),
                     );
-                    ptrs.insert(up_name, b_up.mapped()?);
-                    ptrs.insert(dn_name, b_dn.mapped()?);
+                    ptrs.insert(up_name.clone(), b_up.mapped()?);
+                    ptrs.insert(dn_name.clone(), b_dn.mapped()?);
+                    host_mut.insert(up_name, b_up.as_mut_slice().as_mut_ptr());
+                    host_mut.insert(dn_name, b_dn.as_mut_slice().as_mut_ptr());
                     bufs.push(b_up);
                     bufs.push(b_dn);
                     pinned_bytes += need;
@@ -409,21 +456,38 @@ fn host_experts(shards: &Shards, split: usize, orders: &[Vec<usize>]) -> Result<
         };
 
         if !pinned {
+            let layer_cpu_mxfp4 = want_cpu_mxfp4 && up_t.kind == 39 && dn_t.kind == 39;
+            if layer_cpu_mxfp4 {
+                any_cpu_mxfp4 = true;
+            }
             if ids_host_ptr.is_null() {
-                let mut ids_buf = PinnedBuf::<u8>::new(40)?;
+                let mut ids_buf = PinnedBuf::<u8>::new(MAX_BATCH * 40)?;
                 ids_host_ptr = ids_buf.as_mut_slice().as_mut_ptr().cast();
-                let mut b_up = PinnedBuf::<u8>::new(10 * 4096 * 24 * 17)?;
-                bounce_up_ptr = b_up.as_mut_slice().as_mut_ptr();
-                bounce_up_dev = b_up.mapped()?;
-                let mut b_dn = PinnedBuf::<u8>::new(10 * 768 * 128 * 17)?;
-                bounce_down_ptr = b_dn.as_mut_slice().as_mut_ptr();
-                bounce_down_dev = b_dn.mapped()?;
+                let mut lat_buf = PinnedBuf::<u8>::new(MAX_BATCH * 768 * 4)?;
+                latent_host_ptr = lat_buf.as_mut_slice().as_mut_ptr().cast();
+                let mut eout_buf = PinnedBuf::<u8>::new(MAX_BATCH * 10 * 768 * 4)?;
+                eout_host_ptr = eout_buf.as_mut_slice().as_mut_ptr().cast();
+                eout_cpu_dev = eout_buf.mapped()?;
                 bufs.push(ids_buf);
-                bufs.push(b_up);
-                bufs.push(b_dn);
+                bufs.push(lat_buf);
+                bufs.push(eout_buf);
+                if !layer_cpu_mxfp4 {
+                    let mut b_up = PinnedBuf::<u8>::new(10 * 4096 * 24 * 17)?;
+                    bounce_up_ptr = b_up.as_mut_slice().as_mut_ptr();
+                    bounce_up_dev = b_up.mapped()?;
+                    let mut b_dn = PinnedBuf::<u8>::new(10 * 768 * 128 * 17)?;
+                    bounce_down_ptr = b_dn.as_mut_slice().as_mut_ptr();
+                    bounce_down_dev = b_dn.mapped()?;
+                    bufs.push(b_up);
+                    bufs.push(b_dn);
+                }
             }
             let st = Box::new(MmapStage {
                 ids_host: ids_host_ptr,
+                latent_host: latent_host_ptr,
+                eout_host: eout_host_ptr,
+                batch_n: std::sync::atomic::AtomicUsize::new(1),
+                cpu_mxfp4: layer_cpu_mxfp4,
                 split,
                 up_base: unsafe { shards.files[up_s].data.as_ptr().add(up_t.offset) },
                 up_bytes: up_b,
@@ -439,18 +503,26 @@ fn host_experts(shards: &Shards, split: usize, orders: &[Vec<usize>]) -> Result<
         }
     }
     if mmap_layers > 0 {
+        let mode = if any_cpu_mxfp4 {
+            "computed on CPU via AVX-512 VNNI"
+        } else {
+            "streamed via mmap bounce"
+        };
         eprintln!(
-            "NemoChonk: {:.1} GiB pinned in RAM, {mmap_layers} MoE layers streamed via mmap bounce",
+            "NemoChonk: {:.1} GiB pinned in RAM, {mmap_layers} MoE layers {mode}",
             pinned_bytes as f64 / (1u64 << 30) as f64
         );
     }
     Ok(HostLoad {
         ptrs,
+        host_mut,
         bufs,
         stages,
         stage_ptrs,
         bounce_up: bounce_up_dev,
         bounce_down: bounce_down_dev,
+        eout_cpu: eout_cpu_dev,
+        cpu_mxfp4: any_cpu_mxfp4,
     })
 }
 
@@ -468,23 +540,24 @@ fn gather_parallel(src: &[u8], bytes: usize, order: &[usize], dst: &mut [u8]) {
 }
 
 fn scratch(a: &mut Alloc) -> Result<Scratch> {
-    // Outputs of the stacked input matrices, in their row order.
-    let big = a.floats(GDP_IN_ROWS)?;
+    // Outputs of the stacked input matrices, in their row order (sized for MAX_BATCH).
+    let big = a.floats(MAX_BATCH * GDP_IN_ROWS)?;
     let gate = big + 4 * 16896;
-    let q = a.floats(MQA_IN_ROWS)?;
+    let q = a.floats(MAX_BATCH * MQA_IN_ROWS)?;
     let k = q + 4 * 4096;
+    let pos = a.bytes(PIN_BATCH_BYTES)?;
     Ok(Scratch {
-        streams: a.floats(3 * EMBD)?,
-        cur: a.floats(EMBD)?,
-        shortcut: a.floats(EMBD)?,
-        update: a.floats(EMBD)?,
+        streams: a.floats(MAX_BATCH * 3 * EMBD)?,
+        cur: a.floats(MAX_BATCH * EMBD)?,
+        shortcut: a.floats(MAX_BATCH * EMBD)?,
+        update: a.floats(MAX_BATCH * EMBD)?,
         big,
-        mixed: a.floats(16896)?,
+        mixed: a.floats(MAX_BATCH * 16896)?,
         gate,
         beta: gate + 4 * 1536,
         alpha: gate + 4 * (1536 + 72),
-        gdp: a.floats(1536)?,
-        gdp_norm: a.floats(1536)?,
+        gdp: a.floats(MAX_BATCH * 1536)?,
+        gdp_norm: a.floats(MAX_BATCH * 1536)?,
         q,
         k,
         v: k + 4 * 256,
@@ -496,28 +569,28 @@ fn scratch(a: &mut Alloc) -> Result<Scratch> {
         list: a.floats(TOP_K)?,
         att_scores: a.floats(16 * TOP_K)?,
         part: a.floats(TOP_K / 64 * 4096)?,
-        att: a.floats(4096)?,
-        router: a.floats(EXPERTS)?,
-        latent: a.floats(768)?,
-        ids: a.floats(10)?,
-        wts: a.floats(10)?,
-        hidden: a.floats(10 * 4096)?,
-        eout: a.floats(10 * 768)?,
-        routed: a.floats(768)?,
+        att: a.floats(MAX_BATCH * 4096)?,
+        router: a.floats(MAX_BATCH * EXPERTS)?,
+        latent: a.floats(MAX_BATCH * 768)?,
+        ids: a.floats(MAX_BATCH * 10)?,
+        wts: a.floats(MAX_BATCH * 10)?,
+        hidden: a.floats(MAX_BATCH * 10 * 4096)?,
+        eout: a.floats(MAX_BATCH * 10 * 768)?,
+        routed: a.floats(MAX_BATCH * 768)?,
         stage: a.bytes(10 * 768 * 128 * 17)?,
         stage_up: a.bytes(10 * 4096 * 24 * 17)?,
-        wide: a.floats(12288)?,
-        logits: a.floats(VOCAB)?,
-        best: a.floats(1)?,
+        wide: a.floats(MAX_BATCH * 12288)?,
+        logits: a.floats(MAX_BATCH * VOCAB)?,
+        best: a.floats(MAX_BATCH)?,
         params: a.floats(SAMPLE_PARAMS)?,
         top_tiles: a.bytes(TOP_TILES * SAMPLE_K * 8)?,
         top_mid: a.bytes(TOP_MID * SAMPLE_K * 8)?,
         ranked: a.bytes(SAMPLE_K * 8)?,
-        pos: {
-            let p = a.bytes(PIN_IN_STRIDE)?;
-            p
-        },
-        embd_row: 0,
+        qx: a.bytes(MAX_BATCH * MAX_QX_COLS)?,
+        sx: a.floats(MAX_BATCH * (MAX_QX_COLS / 32))?,
+        pos,
+        embd_row: pos + 4,
+        embd_batch: pos + (MAX_BATCH * 4) as u64,
     })
 }
 
@@ -532,9 +605,10 @@ fn state(shards: &Shards, a: &mut Alloc, i: usize) -> Result<State> {
         if shards.contains(&format!("blk.{i}.ssm_a.weight")) {
             State::Gdp(a.floats(3 * 16896)?, a.floats(24 * 64 * 128)?)
         } else {
+            // NVFP4 keys/values (144 B/pos each = 128 B codes + 16 B scales); index stays FP16.
             State::Mqa(
-                a.bytes(CONTEXT * 512)?,
-                a.bytes(CONTEXT * 512)?,
+                a.bytes(CONTEXT * 144)?,
+                a.bytes(CONTEXT * 144)?,
                 a.bytes(CONTEXT * 256)?,
             )
         },
@@ -610,6 +684,8 @@ fn moe(shards: &Shards, w: &Store, p: &Placement, i: usize) -> Result<Moe> {
         mmap_stage: w.mmap_stages.get(&i).copied().unwrap_or(0),
         bounce_up: w.bounce_up,
         bounce_down: w.bounce_down,
+        eout_cpu: w.eout_cpu,
+        cpu_mxfp4: w.cpu_mxfp4 && w.mmap_stages.contains_key(&i),
         shared_up: g("ffn_up_shexp.weight")?,
         shared_down: g("ffn_down_shexp.weight")?,
     })
@@ -645,7 +721,7 @@ fn layer(shards: &Shards, w: &Store, p: &Placement, i: usize, state: &State) -> 
 impl Nemo {
     pub fn load(file: FileMap) -> Result<Self> {
         let shards = Shards::open(file)?;
-        let (stream, module) = crate::gpu::compile()?;
+        let (stream, module) = crate::gpu::compile_raw()?;
         let funcs = KERNELS
             .iter()
             .map(|&n| Ok((n, module.load_function(n)?)))
@@ -655,32 +731,97 @@ impl Nemo {
             map,
             stream: stream.clone(),
             host: HashMap::new(),
+            host_mut: HashMap::new(),
             mmap_stages: HashMap::new(),
             bounce_up: 0,
             bounce_down: 0,
+            eout_cpu: 0,
+            cpu_mxfp4: false,
         };
         upload_mixes(&shards, &mut store)?;
         let mut alloc = Alloc {
             stream: stream.clone(),
             keep: Vec::new(),
         };
-        let mut s = scratch(&mut alloc)?;
-        s.embd_row = s.pos + 4;
+        let s = scratch(&mut alloc)?;
         let count = shards.files[0].meta["nemochonk.block_count"]
             .as_u64()
             .context("block_count")? as usize;
-        upload_q8(&shards, &funcs["nc_repack_q8"], &mut store, count)?;
+        upload_q8(&shards, funcs["nc_repack_q8"], &mut store, count)?;
         let states = (0..count)
             .map(|i| state(&shards, &mut alloc, i))
             .collect::<Result<Vec<_>>>()?;
+        let mut saved_states = Vec::new();
+        let mut gdp_replay = Vec::with_capacity(count);
+        for st in &states {
+            match *st {
+                State::Gdp(..) => {
+                    saved_states.push((alloc.bytes(3 * 16896 * 4)?, 3 * 16896 * 4));
+                    saved_states.push((alloc.bytes(24 * 64 * 128 * 4)?, 24 * 64 * 128 * 4));
+                    gdp_replay.push(Some(alloc.floats(MAX_BATCH * GDP_IN_ROWS)?));
+                }
+                State::Mqa(..) => gdp_replay.push(None),
+            }
+        }
         let path = usage::counts_path(&shards.files[0].path);
         let counts = usage::read_counts(&path, count);
         let orders: Vec<_> = counts.chunks(EXPERTS).map(usage::order).collect();
         let (split, host, stages) = Self::load_experts(&shards, &mut store, &counts, &orders)?;
+        let slots_host = usage::slots(&orders);
         let place = Placement {
             split,
-            slots: alloc.words(&usage::slots(&orders))?,
+            slots: alloc.words(&slots_host)?,
             counts: alloc.words(&counts)?,
+        };
+        let swap = if split > 0 && split < EXPERTS {
+            let mut slot_owner = vec![0usize; count * EXPERTS];
+            for (l, ord) in orders.iter().enumerate() {
+                for (sl, &e) in ord.iter().enumerate() {
+                    slot_owner[l * EXPERTS + sl] = e;
+                }
+            }
+            let mut layers_meta = Vec::with_capacity(count);
+            for i in 0..count {
+                let up_name = format!("blk.{i}.ffn_up_exps.weight");
+                let dn_name = format!("blk.{i}.ffn_down_exps.weight");
+                if shards.contains(&up_name) {
+                    let (up_s, up_t) = shards.get(&up_name);
+                    let (dn_s, dn_t) = shards.get(&dn_name);
+                    layers_meta.push(Some(SwapLayer {
+                        up_file: unsafe { shards.files[up_s].data.as_ptr().add(up_t.offset) },
+                        down_file: unsafe { shards.files[dn_s].data.as_ptr().add(dn_t.offset) },
+                        up_gpu: store.get(&up_name)?,
+                        down_gpu: store.get(&dn_name)?,
+                        up_pin: store
+                            .host_mut
+                            .get(&up_name)
+                            .copied()
+                            .unwrap_or(std::ptr::null_mut()),
+                        down_pin: store
+                            .host_mut
+                            .get(&dn_name)
+                            .copied()
+                            .unwrap_or(std::ptr::null_mut()),
+                        mmap_stage: store.mmap_stages.get(&i).copied().unwrap_or(0)
+                            as *mut MmapStage,
+                        up_bytes: expert_bytes(up_t)?,
+                        down_bytes: expert_bytes(dn_t)?,
+                    }));
+                } else {
+                    layers_meta.push(None);
+                }
+            }
+            Some(SwapState {
+                slots_dev: place.slots,
+                slots_host,
+                slot_owner,
+                last_counts: counts.clone(),
+                heat: counts.iter().map(|&c| (c as f32).min(50.0) * 0.25).collect(),
+                layers: layers_meta,
+                since_swap: 0,
+            })
+        } else {
+            None
         };
         let layers = (0..count)
             .zip(&states)
@@ -713,16 +854,22 @@ impl Nemo {
             embd,
             scale,
             output: store.get("output.weight")?,
-            states: recurrent.flatten().collect(),
             layers,
             head,
             s,
             pin_in: PinnedBuf::new(8 * PIN_IN_STRIDE)?,
             pin_slot: 0,
+            pin_batch: PinnedBuf::new(PIN_BATCH_BYTES)?,
             pin_params: PinnedBuf::new(SAMPLE_PARAMS)?,
             pin_out: Mutex::new(PinnedBuf::new(2 * SAMPLE_K)?),
+            states: recurrent.flatten().collect(),
+            saved_states,
+            checkpoints: Vec::new(),
+            gdp_replay,
+            last_batch_len: 0,
             split,
             usage: Usage::new(path, place.counts, count),
+            swap,
             history: Vec::new(),
             graphs: Vec::new(),
             prefill_graphs: Vec::new(),
@@ -766,9 +913,12 @@ impl Nemo {
         if split < EXPERTS {
             let hl = host_experts(shards, split, orders)?;
             store.host = hl.ptrs;
+            store.host_mut = hl.host_mut;
             store.mmap_stages = hl.stage_ptrs;
             store.bounce_up = hl.bounce_up;
             store.bounce_down = hl.bounce_down;
+            store.eout_cpu = hl.eout_cpu;
+            store.cpu_mxfp4 = hl.cpu_mxfp4;
             Ok((split, hl.bufs, hl.stages))
         } else {
             Ok((split, Vec::new(), Vec::new()))

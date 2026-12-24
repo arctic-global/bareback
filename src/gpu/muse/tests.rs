@@ -150,7 +150,8 @@ impl Rig {
     ) -> Result<()> {
         let f = self.module.load_function(name)?;
         if smem > 0 {
-            allow_large_smem(&f)?;
+            use cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+            f.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 << 10)?;
         }
         let mut call = self.stream.launch_builder(&f);
         for a in args {

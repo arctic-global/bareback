@@ -94,9 +94,16 @@ impl Usage {
     }
 }
 
+// Tokens between dynamic VRAM/RAM expert swap checks.
+const SWAP_EVERY: usize = 512;
+const MAX_SWAPS_PER_LAYER: usize = 1;
+
 impl Nemo {
     pub(super) fn note_token(&mut self) {
         self.usage.unsaved += 1;
+        if let Some(sw) = &mut self.swap {
+            sw.since_swap += 1;
+        }
         if self.usage.unsaved < SAVE_EVERY {
             return;
         }
@@ -104,6 +111,134 @@ impl Nemo {
         if let Err(e) = self.save_usage() {
             eprintln!("NemoChonk: could not save expert use: {e:#}");
         }
+    }
+
+    // Only swap experts between requests (never mid-prefill or mid-decode).
+    pub(super) fn maybe_swap_between_requests(&mut self) {
+        let due = self.swap.as_ref().is_some_and(|sw| sw.since_swap >= SWAP_EVERY);
+        if due {
+            if let Some(sw) = &mut self.swap {
+                sw.since_swap = 0;
+            }
+            if let Err(e) = self.maybe_swap_experts() {
+                eprintln!("NemoChonk: expert swap error: {e:#}");
+            }
+        }
+    }
+
+    pub(super) fn maybe_swap_experts(&mut self) -> Result<()> {
+        if self.swap.is_none() || self.split == 0 || self.split >= EXPERTS {
+            return Ok(());
+        }
+        let mut counts = vec![0u32; self.usage.layers * EXPERTS];
+        unsafe {
+            cudarc::driver::result::memcpy_dtoh_async(
+                &mut counts,
+                self.usage.counts,
+                self.stream.cu_stream(),
+            )
+        }?;
+        self.stream.synchronize()?;
+
+        let split = self.split;
+        let sw = self.swap.as_mut().unwrap();
+        for i in 0..counts.len() {
+            let delta = counts[i].saturating_sub(sw.last_counts[i]) as f32;
+            sw.last_counts[i] = counts[i];
+            sw.heat[i] = sw.heat[i] * 0.85 + delta;
+        }
+
+        let mut total_swaps = 0usize;
+        for (l, meta_opt) in sw.layers.iter().enumerate() {
+            let Some(meta) = meta_opt else {
+                continue;
+            };
+            let base = l * EXPERTS;
+            for _ in 0..MAX_SWAPS_PER_LAYER {
+                // Find coldest VRAM slot and hottest RAM slot.
+                let (mut cold_slot, mut cold_heat) = (0usize, f32::INFINITY);
+                for sl in 0..split {
+                    let e = sw.slot_owner[base + sl];
+                    let h = sw.heat[base + e];
+                    if h < cold_heat {
+                        cold_heat = h;
+                        cold_slot = sl;
+                    }
+                }
+                let (mut hot_slot, mut hot_heat) = (split, -1.0f32);
+                for sl in split..EXPERTS {
+                    let e = sw.slot_owner[base + sl];
+                    let h = sw.heat[base + e];
+                    if h > hot_heat {
+                        hot_heat = h;
+                        hot_slot = sl;
+                    }
+                }
+                if hot_heat <= cold_heat * 2.0 + 16.0 {
+                    break;
+                }
+                let hot_e = sw.slot_owner[base + hot_slot];
+                let cold_e = sw.slot_owner[base + cold_slot];
+                unsafe {
+                    let err = cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                        meta.up_gpu + (cold_slot * meta.up_bytes) as u64,
+                        meta.up_file.add(hot_e * meta.up_bytes).cast(),
+                        meta.up_bytes,
+                        self.stream.cu_stream(),
+                    );
+                    ensure!(
+                        err == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                        "swap up HtoD: {err:?}"
+                    );
+                    let err = cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                        meta.down_gpu + (cold_slot * meta.down_bytes) as u64,
+                        meta.down_file.add(hot_e * meta.down_bytes).cast(),
+                        meta.down_bytes,
+                        self.stream.cu_stream(),
+                    );
+                    ensure!(
+                        err == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                        "swap down HtoD: {err:?}"
+                    );
+                    if !meta.up_pin.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            meta.up_file.add(cold_e * meta.up_bytes),
+                            meta.up_pin.add((hot_slot - split) * meta.up_bytes),
+                            meta.up_bytes,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            meta.down_file.add(cold_e * meta.down_bytes),
+                            meta.down_pin.add((hot_slot - split) * meta.down_bytes),
+                            meta.down_bytes,
+                        );
+                    } else if !meta.mmap_stage.is_null() {
+                        (*meta.mmap_stage).order[hot_slot - split] = cold_e;
+                    }
+                }
+                sw.slot_owner[base + cold_slot] = hot_e;
+                sw.slot_owner[base + hot_slot] = cold_e;
+                sw.slots_host[base + hot_e] = cold_slot as u32;
+                sw.slots_host[base + cold_e] = hot_slot as u32;
+                total_swaps += 1;
+            }
+        }
+        if total_swaps > 0 {
+            unsafe {
+                let err = cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                    sw.slots_dev,
+                    sw.slots_host.as_ptr().cast(),
+                    sw.slots_host.len() * 4,
+                    self.stream.cu_stream(),
+                );
+                ensure!(
+                    err == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+                    "swap slots HtoD: {err:?}"
+                );
+            }
+            self.stream.synchronize()?;
+            eprintln!("NemoChonk: dynamically swapped {total_swaps} hot experts into VRAM");
+        }
+        Ok(())
     }
 
     fn save_usage(&self) -> Result<()> {

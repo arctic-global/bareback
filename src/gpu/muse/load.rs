@@ -9,6 +9,7 @@ use cudarc::driver::DevicePtr;
 const RESERVE: usize = 1536 << 20;
 const KERNELS: &[&str] = &[
     "mg_embed",
+    "mg_embed_q5k",
     "mg_norm_quant",
     "mg_quant",
     "mg_post_norm",
@@ -16,29 +17,39 @@ const KERNELS: &[&str] = &[
     "mg_repack_q6k",
     "mg_q6k_to_q4k",
     "mg_mv_q4k",
+    "mg_mv_q5k",
     "mg_mv_q6k",
     "mg_mv4_q6k",
     "mg_glu_q4k",
+    "mg_glu_q5k",
     "mg_glu_q6k",
     "mg_mvn_q4k",
+    "mg_mvn_q5k",
     "mg_mvn_q6k",
     "mg_glu_n_q4k",
+    "mg_glu_n_q5k",
     "mg_glu_n_q6k",
     "mg_mm_q4k",
     "mg_mm128_q4k",
+    "mg_mm_q5k",
     "mg_mm_q6k",
     "mg_mm_f4",
     "mg_mm16_q4k",
+    "mg_mm16_q5k",
     "mg_mm16_q6k",
     "mg_mm16_f4",
     "mg_mm32_q4k",
+    "mg_mm32_q5k",
     "mg_mm32_q6k",
     "mg_mm_glu_q4k",
+    "mg_mm_glu_q5k",
     "mg_mm_glu_q6k",
     "mg_mm16_glu_q4k",
+    "mg_mm16_glu_q5k",
     "mg_mm16_glu_q6k",
     "mg_mm16_glu_f4",
     "mg_mm32_glu_q4k",
+    "mg_mm32_glu_q5k",
     "mg_mm32_glu_q6k",
     "mg_qkv",
     "mg_attn_prompt",
@@ -103,8 +114,8 @@ fn check_shape(file: &FileMap) -> Result<()> {
         ensure!(meta(file, key)? as usize == want, "unexpected {key}");
     }
     ensure!(
-        file.tensors["token_embd.weight"].kind == Q4K,
-        "the embedding must be Q4_K"
+        matches!(file.tensors["token_embd.weight"].kind, Q4K | Q5K),
+        "the embedding must be Q4_K or Q5_K"
     );
     Ok(())
 }
@@ -128,8 +139,8 @@ fn tensor<'a>(file: &'a FileMap, name: &str) -> Result<&'a Tensor> {
 
 fn matrix_kind(t: &Tensor, name: &str) -> Result<u32> {
     ensure!(
-        matches!(t.kind, Q4K | Q6K),
-        "{name}: only Q4_K and Q6_K matrices are supported, found type {}",
+        matches!(t.kind, Q4K | Q5K | Q6K),
+        "{name}: only Q4_K, Q5_K and Q6_K matrices are supported, found type {}",
         t.kind
     );
     Ok(t.kind)
@@ -171,7 +182,8 @@ impl Plan {
             self.q6k.push((parts[0].offset, parts[0].len, p));
             p
         } else {
-            let p = self.alloc.bytes(blocks * 144)?;
+            let block_bytes = if kind == Q5K { 176 } else { 144 };
+            let p = self.alloc.bytes(blocks * block_bytes)?;
             let mut at = p;
             for t in &parts {
                 self.ranges.push((t.offset, t.offset + t.len, at));
@@ -199,8 +211,14 @@ impl Plan {
 fn layer(file: &FileMap, plan: &mut Plan, i: usize, local: bool, context: usize) -> Result<Layer> {
     let n = |s: &str| format!("blk.{i}.{s}.weight");
     let slots = if local { RING } else { context };
-    let cache = slots * KV * 2;
-    let stack_v = tensor(file, &n("attn_v"))?.kind == Q4K;
+    // Local rings keep FP16 (512 B/pos); global layers use NVFP4 (144 B/pos = 72 B/head).
+    let cache = if local {
+        slots * KV * 2
+    } else {
+        slots * (KV / 2 + KV / 16)
+    };
+    let v_kind = tensor(file, &n("attn_v"))?.kind;
+    let stack_v = v_kind == tensor(file, &n("attn_q"))?.kind && v_kind != Q6K;
     let qkg = if stack_v {
         plan.matrix(
             file,
@@ -263,9 +281,9 @@ fn scratch(a: &mut Alloc) -> Result<Scratch> {
     })
 }
 
-// Cache bytes of one position in the global layers.
+// Cache bytes of one position in the global layers (NVFP4: 144 B for K + 144 B for V).
 fn per_position(local: &[bool]) -> usize {
-    local.iter().filter(|&&l| !l).count() * 2 * KV * 2
+    local.iter().filter(|&&l| !l).count() * 2 * (KV / 2 + KV / 16)
 }
 
 // VRAM the model needs beside the global caches.
@@ -314,7 +332,7 @@ impl Muse {
     pub fn load(file: FileMap, draft: Option<&std::path::Path>) -> Result<Self> {
         check_shape(&file)?;
         let local = local_layers(&file)?;
-        let (stream, module) = crate::gpu::compile()?;
+        let (stream, module) = crate::gpu::compile_raw()?;
         let draft = draft
             .map(|dir| draft::Drafter::load(dir, &stream))
             .transpose()?;
@@ -326,22 +344,28 @@ impl Muse {
         for name in [
             "mg_mm_q4k",
             "mg_mm128_q4k",
+            "mg_mm_q5k",
             "mg_mm_q6k",
             "mg_mm_f4",
             "mg_mm16_q4k",
+            "mg_mm16_q5k",
             "mg_mm16_q6k",
             "mg_mm16_f4",
             "mg_mm32_q4k",
+            "mg_mm32_q5k",
             "mg_mm32_q6k",
             "mg_mm_glu_q4k",
+            "mg_mm_glu_q5k",
             "mg_mm_glu_q6k",
             "mg_mm16_glu_q4k",
+            "mg_mm16_glu_q5k",
             "mg_mm16_glu_q6k",
             "mg_mm16_glu_f4",
             "mg_mm32_glu_q4k",
+            "mg_mm32_glu_q5k",
             "mg_mm32_glu_q6k",
         ] {
-            allow_large_smem(&funcs[name])?;
+            allow_large_smem(funcs[name])?;
         }
         let mut plan = Plan {
             ranges: vec![],
@@ -369,17 +393,25 @@ impl Muse {
         let s = scratch(&mut plan.alloc)?;
         plan.ranges.sort_by_key(|r| r.0);
         vmm::read_to_device(&file.path, &plan.ranges, &stream)?;
-        repack_q6k(&file, &plan.q6k, &funcs["mg_repack_q6k"], &stream)?;
+        repack_q6k(&file, &plan.q6k, funcs["mg_repack_q6k"], &stream)?;
         if draft_head.ptr != head.ptr {
             let blocks = (head.rows * head.cols / 256) as u64;
-            let mut call = stream.launch_builder(&funcs["mg_q6k_to_q4k"]);
-            call.arg(&head.ptr).arg(&draft_head.ptr).arg(&blocks);
-            let config = LaunchConfig {
-                grid_dim: ((blocks as usize).div_ceil(8) as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe { call.launch(config) }?;
+            let mut params: [*mut std::ffi::c_void; 3] = [
+                (&head.ptr as *const u64) as *mut _,
+                (&draft_head.ptr as *const u64) as *mut _,
+                (&blocks as *const u64) as *mut _,
+            ];
+            unsafe {
+                crate::gpu::launch_raw(
+                    funcs["mg_q6k_to_q4k"],
+                    &stream,
+                    ((blocks as usize).div_ceil(8) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                    false,
+                )
+            }?;
         }
         stream.synchronize()?;
         let rope_base = meta(&file, "rope.freq_base")? as f32;
@@ -434,7 +466,7 @@ impl Muse {
 fn repack_q6k(
     file: &FileMap,
     list: &[(usize, usize, u64)],
-    f: &CudaFunction,
+    f: cudarc::driver::sys::CUfunction,
     stream: &Arc<CudaStream>,
 ) -> Result<()> {
     let largest = list.iter().map(|r| r.1).max().unwrap_or(0);
@@ -446,15 +478,23 @@ fn repack_q6k(
     for &(offset, len, dst) in list {
         vmm::read_to_device(&file.path, &[(offset, offset + len, tp)], stream)?;
         let blocks = len / 210;
-        let mut call = stream.launch_builder(f);
         let b = blocks as u64;
-        call.arg(&tp).arg(&dst).arg(&b);
-        let config = LaunchConfig {
-            grid_dim: (blocks.div_ceil(256) as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { call.launch(config) }?;
+        let mut params: [*mut std::ffi::c_void; 3] = [
+            (&tp as *const u64) as *mut _,
+            (&dst as *const u64) as *mut _,
+            (&b as *const u64) as *mut _,
+        ];
+        unsafe {
+            crate::gpu::launch_raw(
+                f,
+                stream,
+                (blocks.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+                false,
+            )
+        }?;
         stream.synchronize()?;
     }
     Ok(())

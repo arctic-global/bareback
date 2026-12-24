@@ -95,8 +95,13 @@ impl Muse {
         )
     }
     pub(super) fn embed_gpu(&self, ids: u64, x: u64, n: usize, norm: bool) -> Result<()> {
+        let name = if self.embd.kind == Q5K {
+            "mg_embed_q5k"
+        } else {
+            "mg_embed"
+        };
         self.run(
-            "mg_embed",
+            name,
             (n, 1),
             256,
             &[P(ids), P(self.embd.ptr), P(x), I(norm as i32)],
@@ -235,12 +240,11 @@ impl Muse {
         )
     }
     fn kind(m: &Mat) -> &'static str {
-        if m.kind == NVFP4 {
-            "f4"
-        } else if m.kind == Q6K {
-            "q6k"
-        } else {
-            "q4k"
+        match m.kind {
+            NVFP4 => "f4",
+            Q6K => "q6k",
+            Q5K => "q5k",
+            _ => "q4k",
         }
     }
     // y = W x for one position, from the quantized activations.
@@ -283,10 +287,10 @@ impl Muse {
         stride: usize,
     ) -> Result<()> {
         if n <= 4 && m.kind != NVFP4 && m.rows >= 512 {
-            let name = if m.kind == Q6K {
-                "mg_mvn_q6k"
-            } else {
-                "mg_mvn_q4k"
+            let name = match m.kind {
+                Q6K => "mg_mvn_q6k",
+                Q5K => "mg_mvn_q5k",
+                _ => "mg_mvn_q4k",
             };
             return self.run(
                 name,
@@ -489,10 +493,10 @@ impl Muse {
         self.mm(&l.out, s.y, n, EMBD)?;
         self.post_norm(l.post_attn, 0, l.ffn_norm, n)?;
         if n <= 4 {
-            let glu = if l.gate.kind == Q6K {
-                "mg_glu_n_q6k"
-            } else {
-                "mg_glu_n_q4k"
+            let glu = match l.gate.kind {
+                Q6K => "mg_glu_n_q6k",
+                Q5K => "mg_glu_n_q5k",
+                _ => "mg_glu_n_q4k",
             };
             self.run(
                 glu,
@@ -512,15 +516,22 @@ impl Muse {
             self.quant(s.g, n, FF)?;
             self.mm(&l.down, s.y, n, EMBD)?;
         } else {
-            let (glu, threads, r2) = match (n <= 16, n <= MAX_ROWS, l.gate.kind == Q6K) {
-                (true, _, false) => ("mg_mm16_glu_q4k", 128, 32),
-                (true, _, true) => ("mg_mm16_glu_q6k", 128, 32),
-                (false, true, false) => ("mg_mm32_glu_q4k", 128, 32),
-                (false, true, true) => ("mg_mm32_glu_q6k", 128, 32),
-                (_, _, false) => ("mg_mm_glu_q4k", 256, 64),
-                (_, _, true) => ("mg_mm_glu_q6k", 256, 32),
+            let (glu, threads, r2) = match (n <= 16, n <= MAX_ROWS, l.gate.kind) {
+                (true, _, Q6K) => ("mg_mm16_glu_q6k", 128, 32),
+                (true, _, Q5K) => ("mg_mm16_glu_q5k", 128, 32),
+                (true, _, _) => ("mg_mm16_glu_q4k", 128, 32),
+                (false, true, Q6K) => ("mg_mm32_glu_q6k", 128, 32),
+                (false, true, Q5K) => ("mg_mm32_glu_q5k", 128, 32),
+                (false, true, _) => ("mg_mm32_glu_q4k", 128, 32),
+                (_, _, Q6K) => ("mg_mm_glu_q6k", 256, 32),
+                (_, _, Q5K) => ("mg_mm_glu_q5k", 256, 32),
+                (_, _, _) => ("mg_mm_glu_q4k", 256, 64),
             };
-            let units = if l.gate.kind == Q6K { 15 } else { 9 };
+            let units = match l.gate.kind {
+                Q6K => 15,
+                Q5K => 11,
+                _ => 9,
+            };
             let room = 8 * n.min(64).div_ceil(8);
             let smem =
                 (2 * (2 * r2 * units * 16 + room * 352)).max(n.min(64) * 2 * (r2 + 1) * 4) as u32;

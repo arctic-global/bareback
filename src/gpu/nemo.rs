@@ -3,17 +3,20 @@
 use super::vmm::PinnedBuf;
 use crate::gguf::FileMap;
 use anyhow::{ensure, Context, Result};
-use cudarc::driver::{
-    CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaGraph, CudaSlice, CudaStream};
+#[cfg(test)]
+use cudarc::driver::{LaunchConfig, PushKernelArg};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 
+mod cpu_mxfp4;
 mod load;
 mod model;
 mod pass;
 mod usage;
 
 pub const CONTEXT: usize = 131_072;
+const MAX_BATCH: usize = 8;
+const MAX_QX_COLS: usize = 12288;
 const EMBD: usize = 3072;
 const VOCAB: usize = 262_144;
 const EXPERTS: usize = 512;
@@ -24,6 +27,7 @@ const TOP_MID: usize = TOP_TILES.div_ceil(16);
 const SAMPLE_PARAMS: usize = 3 + VOCAB / 32;
 const EMBD_ROW_BYTES: usize = EMBD / 32 * 34;
 const PIN_IN_STRIDE: usize = 4 + EMBD_ROW_BYTES;
+const PIN_BATCH_BYTES: usize = MAX_BATCH * 4 + MAX_BATCH * EMBD_ROW_BYTES;
 // Matrix-vector kernels: a warp per row, this many rows per block.
 const MV_ROWS_PER_BLOCK: usize = 4;
 // Rows of the stacked input matrices: q k v gate beta alpha, and q k v index key.
@@ -55,6 +59,10 @@ struct Experts {
 
 pub(super) struct MmapStage {
     pub(super) ids_host: *mut i32,
+    pub(super) latent_host: *mut f32,
+    pub(super) eout_host: *mut f32,
+    pub(super) batch_n: std::sync::atomic::AtomicUsize,
+    pub(super) cpu_mxfp4: bool,
     pub(super) split: usize,
     pub(super) up_base: *const u8,
     pub(super) up_bytes: usize,
@@ -63,6 +71,28 @@ pub(super) struct MmapStage {
     pub(super) down_bytes: usize,
     pub(super) down_dst: *mut u8,
     pub(super) order: Box<[usize]>,
+}
+
+pub(super) struct SwapLayer {
+    pub(super) up_file: *const u8,
+    pub(super) down_file: *const u8,
+    pub(super) up_gpu: u64,
+    pub(super) down_gpu: u64,
+    pub(super) up_pin: *mut u8,
+    pub(super) down_pin: *mut u8,
+    pub(super) mmap_stage: *mut MmapStage,
+    pub(super) up_bytes: usize,
+    pub(super) down_bytes: usize,
+}
+
+pub(super) struct SwapState {
+    pub(super) slots_dev: u64,
+    pub(super) slots_host: Vec<u32>,
+    pub(super) slot_owner: Vec<usize>,
+    pub(super) last_counts: Vec<u32>,
+    pub(super) heat: Vec<f32>,
+    pub(super) layers: Vec<Option<SwapLayer>>,
+    pub(super) since_swap: usize,
 }
 
 struct Moe {
@@ -81,6 +111,8 @@ struct Moe {
     mmap_stage: usize,
     bounce_up: u64,
     bounce_down: u64,
+    eout_cpu: u64,
+    cpu_mxfp4: bool,
     shared_up: u64,
     shared_down: u64,
 }
@@ -178,14 +210,23 @@ struct Scratch {
     top_tiles: u64,
     top_mid: u64,
     ranked: u64,
-    // The position of the current token, followed immediately by its Q8_0 embedding row.
+    // Quantized Q8 activations for __dp4a matvec / batched GEMM.
+    qx: u64,
+    sx: u64,
+    // The position(s) of the current token(s), followed by Q8_0 embedding row(s).
     pos: u64,
     embd_row: u64,
+    embd_batch: u64,
+}
+
+pub(super) struct StateCheckpoint {
+    pub(super) history: Vec<u32>,
+    pub(super) data: Vec<u8>,
 }
 
 pub struct Nemo {
     stream: Arc<CudaStream>,
-    funcs: HashMap<&'static str, CudaFunction>,
+    funcs: HashMap<&'static str, cudarc::driver::sys::CUfunction>,
     file: FileMap,
     embd: usize,
     scale: f32,
@@ -195,12 +236,22 @@ pub struct Nemo {
     s: Scratch,
     pin_in: PinnedBuf<u8>,
     pin_slot: usize,
+    pin_batch: PinnedBuf<u8>,
     pin_params: PinnedBuf<u32>,
     pin_out: Mutex<PinnedBuf<u32>>,
     // Recurrent state to clear for a new sequence: pointer and bytes.
     states: Vec<(u64, usize)>,
+    // Snapshot of recurrent states for speculative block rewind.
+    saved_states: Vec<(u64, usize)>,
+    // Host-RAM recurrent state checkpoints (0 VRAM) for instant multi-turn prefix cache hits
+    // even when clients strip <think> or edit the tail of the prompt.
+    checkpoints: Vec<StateCheckpoint>,
+    // Per-layer GDP replay buffer (MAX_BATCH * GDP_IN_ROWS floats) for exact rewind.
+    gdp_replay: Vec<Option<u64>>,
+    last_batch_len: usize,
     split: usize,
     usage: usage::Usage,
+    swap: Option<SwapState>,
     history: Vec<u32>,
     // Captured passes before and after the indexer limit (TOP_K positions):
     // full (with LM head) and prefill (skipping LM head).
@@ -210,37 +261,78 @@ pub struct Nemo {
     _host: Vec<PinnedBuf<u8>>,
     _stages: Vec<Box<MmapStage>>,
     _extra_files: Vec<FileMap>,
-    _module: Arc<CudaModule>,
+    _module: Arc<crate::gpu::RawModule>,
 }
 
 impl Nemo {
-    fn run(&self, name: &str, grid: (usize, usize), block: u32, args: &[Arg]) -> Result<()> {
-        let f = self
+    fn run3(&self, name: &str, grid: (usize, usize, usize), block: u32, args: &[Arg]) -> Result<()> {
+        let &f = self
             .funcs
             .get(name)
             .with_context(|| format!("kernel {name}"))?;
-        let mut call = self.stream.launch_builder(f);
-        for a in args {
-            match a {
-                Arg::P(p) => call.arg(p),
-                Arg::I(i) => call.arg(i),
-                Arg::F(x) => call.arg(x),
-            };
-        }
-        let config = LaunchConfig {
-            grid_dim: (grid.0 as u32, grid.1 as u32, 1),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { call.launch(config) }?;
+        let use_pdl = matches!(
+            name,
+            "nc_read"
+                | "nc_read_batch"
+                | "nc_write"
+                | "nc_write_batch"
+                | "nc_quant_q8"
+                | "nc_mv_q8"
+                | "nc_mv_q8_dp4a"
+                | "nc_mm_q8_dp4a"
+                | "nc_mv_f32"
+                | "nc_mm_f32"
+                | "nc_act"
+                | "nc_conv"
+                | "nc_conv_batch"
+                | "nc_gdp"
+                | "nc_gdp_batch"
+                | "nc_gdp_norm"
+                | "nc_gdp_norm_batch"
+                | "nc_route"
+                | "nc_route_batch"
+                | "nc_moe_mix"
+                | "nc_moe_mix_batch"
+                | "nc_argmax"
+                | "nc_argmax_batch"
+        );
+        let mut ptrs: Vec<*mut std::ffi::c_void> = args
+            .iter()
+            .map(|a| match a {
+                Arg::P(p) => (p as *const u64) as *mut std::ffi::c_void,
+                Arg::I(i) => (i as *const i32) as *mut std::ffi::c_void,
+                Arg::F(x) => (x as *const f32) as *mut std::ffi::c_void,
+            })
+            .collect();
+        unsafe {
+            crate::gpu::launch_raw(
+                f,
+                &self.stream,
+                (grid.0 as u32, grid.1 as u32, grid.2 as u32),
+                (block, 1, 1),
+                0,
+                &mut ptrs,
+                use_pdl,
+            )
+        }?;
         Ok(())
     }
-    // y = W x (+ y when add) for a Q8_0 matrix.
+    fn run(&self, name: &str, grid: (usize, usize), block: u32, args: &[Arg]) -> Result<()> {
+        self.run3(name, (grid.0, grid.1, 1), block, args)
+    }
+    // y = W x (+ y when add) for a Q8_0 matrix using hardware __dp4a.
     fn mv(&self, w: u64, x: u64, y: u64, cols: usize, rows: usize, add: bool) -> Result<()> {
-        ensure!(cols % 32 == 0);
+        ensure!(cols % 32 == 0 && cols <= MAX_QX_COLS);
+        self.run(
+            "nc_quant_q8",
+            (cols / 32, 1),
+            32,
+            &[Arg::P(x), Arg::P(self.s.qx), Arg::P(self.s.sx), Arg::I(cols as i32)],
+        )?;
         let args = [
             Arg::P(w),
-            Arg::P(x),
+            Arg::P(self.s.qx),
+            Arg::P(self.s.sx),
             Arg::P(y),
             Arg::I(cols as i32),
             Arg::I(rows as i32),
@@ -248,8 +340,44 @@ impl Nemo {
         ];
         let warps = MV_ROWS_PER_BLOCK as u32 * 32;
         self.run(
-            "nc_mv_q8",
+            "nc_mv_q8_dp4a",
             (rows.div_ceil(MV_ROWS_PER_BLOCK * 2), 1),
+            warps,
+            &args,
+        )
+    }
+    // Batched y[0..n] = W x[0..n] (+ y when add) for a Q8_0 matrix, reading W once.
+    fn mm(
+        &self,
+        w: u64,
+        x: u64,
+        y: u64,
+        cols: usize,
+        rows: usize,
+        n: usize,
+        add: bool,
+    ) -> Result<()> {
+        ensure!(cols % 32 == 0 && cols <= MAX_QX_COLS && (1..=MAX_BATCH).contains(&n));
+        self.run(
+            "nc_quant_q8",
+            (cols / 32, n),
+            32,
+            &[Arg::P(x), Arg::P(self.s.qx), Arg::P(self.s.sx), Arg::I(cols as i32)],
+        )?;
+        let args = [
+            Arg::P(w),
+            Arg::P(self.s.qx),
+            Arg::P(self.s.sx),
+            Arg::P(y),
+            Arg::I(cols as i32),
+            Arg::I(rows as i32),
+            Arg::I(n as i32),
+            Arg::I(add as i32),
+        ];
+        let warps = MV_ROWS_PER_BLOCK as u32 * 32;
+        self.run(
+            "nc_mm_q8_dp4a",
+            (rows.div_ceil(MV_ROWS_PER_BLOCK), 1),
             warps,
             &args,
         )

@@ -1,6 +1,10 @@
 use crate::{gpu::Verification, model::Model};
 use anyhow::Result;
-use std::time::Instant;
+use std::{
+    path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -28,11 +32,221 @@ impl std::str::FromStr for Mode {
     }
 }
 
+// Persistent on-disk n-gram bank (orders 6 and 4 -> 8-token continuation)
+// shared across requests and sessions so cold prompts get instant n-gram hits.
+const DISK_MAGIC: &[u8; 8] = b"BBNG0001";
+const DISK_SLOTS: usize = 1 << 18; // 262,144 entries (~12 MiB on disk)
+const DISK_ENTRY_BYTES: usize = 48; // key(8) + hits(4) + len(4) + next(32)
+
+#[derive(Clone, Copy)]
+struct DiskEntry {
+    key: u64,
+    hits: u32,
+    len: u32,
+    next: [u32; 8],
+}
+
+impl Default for DiskEntry {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            hits: 0,
+            len: 0,
+            next: [0; 8],
+        }
+    }
+}
+
+struct DiskNgram {
+    path: PathBuf,
+    table: Vec<DiskEntry>,
+    dirty: usize,
+}
+
+static DISK_NGRAM: OnceLock<RwLock<Option<DiskNgram>>> = OnceLock::new();
+
+fn disk_hash64(slice: &[u32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64 ^ ((slice.len() as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    for &t in slice {
+        h = (h ^ u64::from(t)).wrapping_mul(0x100000001b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^= h >> 31;
+    if h == 0 { 1 } else { h }
+}
+
+impl DiskNgram {
+    fn load(path: PathBuf) -> Self {
+        let mut table = vec![DiskEntry::default(); DISK_SLOTS];
+        let expected = 8 + DISK_SLOTS * DISK_ENTRY_BYTES;
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() == expected && &bytes[..8] == DISK_MAGIC {
+                let mut populated = 0usize;
+                for (i, chunk) in bytes[8..].chunks_exact(DISK_ENTRY_BYTES).enumerate() {
+                    let key = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                    if key != 0 {
+                        let hits = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+                        let len = u32::from_le_bytes(chunk[12..16].try_into().unwrap()).min(8);
+                        let mut next = [0u32; 8];
+                        for j in 0..8 {
+                            next[j] = u32::from_le_bytes(chunk[16 + j * 4..20 + j * 4].try_into().unwrap());
+                        }
+                        table[i] = DiskEntry { key, hits, len, next };
+                        populated += 1;
+                    }
+                }
+                eprintln!(
+                    "N-gram disk cache: loaded {populated} entries from {}",
+                    path.display()
+                );
+            }
+        }
+        Self {
+            path,
+            table,
+            dirty: 0,
+        }
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let mut out = Vec::with_capacity(8 + DISK_SLOTS * DISK_ENTRY_BYTES);
+        out.extend_from_slice(DISK_MAGIC);
+        for e in &self.table {
+            out.extend_from_slice(&e.key.to_le_bytes());
+            out.extend_from_slice(&e.hits.to_le_bytes());
+            out.extend_from_slice(&e.len.to_le_bytes());
+            for &t in &e.next {
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+        }
+        let mut tmp = self.path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, &self.path)?;
+        self.dirty = 0;
+        Ok(())
+    }
+
+    fn insert(&mut self, ctx: &[u32], cont: &[u32]) {
+        if cont.len() < 2 {
+            return;
+        }
+        let key = disk_hash64(ctx);
+        let slot = (key as usize) & (DISK_SLOTS - 1);
+        let e = &mut self.table[slot];
+        let n = cont.len().min(8);
+        if e.key == key && e.next[0] == cont[0] && e.next[1] == cont[1] {
+            e.hits = e.hits.saturating_add(1);
+            if n as u32 > e.len {
+                e.len = n as u32;
+                e.next[..n].copy_from_slice(&cont[..n]);
+            }
+            self.dirty += 1;
+        } else if e.key == 0 || e.hits <= 2 {
+            let mut next = [0u32; 8];
+            next[..n].copy_from_slice(&cont[..n]);
+            *e = DiskEntry {
+                key,
+                hits: 1,
+                len: n as u32,
+                next,
+            };
+            self.dirty += 1;
+        } else {
+            // Decay stale entry slowly so new patterns can eventually replace old ones.
+            e.hits = e.hits.saturating_sub(1);
+        }
+    }
+
+    fn ingest(&mut self, seq: &[u32]) {
+        for i in 4..seq.len() {
+            let cont = &seq[i..seq.len().min(i + 8)];
+            if cont.len() < 2 {
+                break;
+            }
+            if i >= 6 {
+                self.insert(&seq[i - 6..i], cont);
+            }
+            self.insert(&seq[i - 4..i], cont);
+        }
+    }
+
+    fn lookup<const L: usize>(&self, seq: &[u32], anchor: u32, min_order: usize) -> Option<[u32; L]> {
+        let len = seq.len();
+        if len < 4 || seq.last() != Some(&anchor) {
+            return None;
+        }
+        for &k in &[6usize, 4] {
+            if k < min_order || len < k {
+                continue;
+            }
+            let key = disk_hash64(&seq[len - k..len]);
+            let e = self.table[(key as usize) & (DISK_SLOTS - 1)];
+            if e.key == key && e.len >= 2 {
+                let mut b = [anchor; L];
+                let take = (e.len as usize).min(L - 1);
+                for j in 0..take {
+                    b[1 + j] = e.next[j];
+                }
+                return Some(b);
+            }
+        }
+        None
+    }
+}
+
+pub fn init_disk_ngram(model_path: &Path) {
+    if std::env::var("BAREBACK_NGRAM_DISK").as_deref() == Ok("0") {
+        return;
+    }
+    let mut p = model_path.as_os_str().to_owned();
+    p.push(".ngram");
+    let bank = DiskNgram::load(PathBuf::from(p));
+    let lock = DISK_NGRAM.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = Some(bank);
+    }
+}
+
+fn lookup_disk_ngram<const L: usize>(seq: &[u32], anchor: u32, min_order: usize) -> Option<[u32; L]> {
+    let lock = DISK_NGRAM.get()?;
+    let g = lock.read().ok()?;
+    g.as_ref()?.lookup::<L>(seq, anchor, min_order)
+}
+
+fn record_disk_ngram(seq: &[u32], prompt_len: usize) {
+    let start = prompt_len.saturating_sub(256);
+    if seq.len().saturating_sub(start) < 8 {
+        return;
+    }
+    let slice = seq[start..].to_vec();
+    std::thread::spawn(move || {
+        let Some(lock) = DISK_NGRAM.get() else {
+            return;
+        };
+        if let Ok(mut g) = lock.write() {
+            if let Some(bank) = g.as_mut() {
+                bank.ingest(&slice);
+                if bank.dirty >= 64 {
+                    if let Err(e) = bank.save() {
+                        eprintln!("N-gram disk cache save failed: {e:#}");
+                    }
+                }
+            }
+        }
+    });
+}
+
 // Multi-order exact suffix history index (orders 12, 6, and 4) backed by the
 // request's full token sequence. Supports both 8-token and 32-token blocks.
 const SLOTS: usize = 1 << 17;
 struct Ngram {
     seq: Vec<u32>,
+    prompt_len: usize,
     idx12: Vec<u32>,
     idx6: Vec<u32>,
     idx4: Vec<u32>,
@@ -41,6 +255,7 @@ impl Ngram {
     fn new(prompt: &[u32]) -> Self {
         let mut n = Self {
             seq: Vec::with_capacity(prompt.len() + 1024),
+            prompt_len: prompt.len(),
             idx12: vec![u32::MAX; SLOTS],
             idx6: vec![u32::MAX; SLOTS],
             idx4: vec![u32::MAX; SLOTS],
@@ -101,6 +316,11 @@ impl Ngram {
                 if let Some(b) = self.lookup_order::<L>(anchor, k) {
                     return Some(b);
                 }
+            }
+        }
+        if min_order <= 6 {
+            if let Some(b) = lookup_disk_ngram::<L>(&self.seq, anchor, min_order) {
+                return Some(b);
             }
         }
         None
@@ -371,6 +591,9 @@ impl Decoder {
     }
     pub fn finish(&mut self) {
         self.charge();
+        if let Some(n) = &self.ngram {
+            record_disk_ngram(&n.seq, n.prompt_len);
+        }
     }
     fn update_rate(&mut self, kind: usize, n: usize, dt: f64) {
         let speed = n as f64 / dt.max(1e-6);
@@ -499,7 +722,7 @@ impl Decoder {
             );
             if self.adaptive {
                 if mode == Mode::Ngram {
-                    self.ng_window.update(check.len, check.row, 32);
+                    self.ng_window.update(check.len, check.row, model.max_verify_width());
                 } else if mode == Mode::Mtp {
                     self.mt_window.update(check.len, check.row, 4);
                 } else {
@@ -554,12 +777,13 @@ impl Decoder {
                 4
             };
             if let Some(n) = &self.ngram {
+                let max_w = model.max_verify_width();
                 let width = if self.adaptive {
-                    self.ng_window.fit(remaining)
-                } else if remaining >= 32 {
+                    self.ng_window.fit(remaining.min(max_w))
+                } else if remaining >= 32 && max_w >= 32 {
                     32
                 } else {
-                    8
+                    8usize.min(max_w).min(remaining)
                 };
                 // Require a long exact suffix for 16/32. A weaker suffix
                 // can still propose a short block if no draft is active.
@@ -572,7 +796,7 @@ impl Decoder {
                         if strong.is_some() {
                             width
                         } else {
-                            width.min(8)
+                            width.min(8).min(max_w)
                         },
                         Mode::Ngram,
                     )?;
@@ -873,5 +1097,20 @@ mod tests {
     fn cycle() {
         let n = Ngram::new(&[42; 13]);
         assert_eq!(n.propose::<8>(42, 12), Some([42; 8]));
+    }
+    #[test]
+    fn disk_ngram_roundtrip() {
+        let tmp = std::env::temp_dir().join("bareback_test_disk.ngram");
+        let _ = std::fs::remove_file(&tmp);
+        let mut bank = DiskNgram::load(tmp.clone());
+        let seq: Vec<u32> = (100..130).collect();
+        bank.ingest(&seq);
+        bank.save().unwrap();
+
+        let reloaded = DiskNgram::load(tmp.clone());
+        let query = [100u32, 101, 102, 103, 104, 105];
+        let got = reloaded.lookup::<8>(&query, 105, 4);
+        assert_eq!(got, Some([105, 106, 107, 108, 109, 110, 111, 112]));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

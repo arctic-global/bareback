@@ -199,7 +199,10 @@ impl Session {
     fn emit(&mut self, t: u32, tok: &Tokenizer) -> Result<bool> {
         self.first.get_or_insert_with(Instant::now);
         self.count += 1;
-        let last = self.count == self.job.limit;
+        self.job.record_token(t);
+        let (loop_p, loop_r) = self.job.detect_loop();
+        let hard_loop = loop_r >= 5 && loop_p * loop_r >= 24;
+        let last = self.count == self.job.limit || hard_loop;
         let event = self.route(t, tok)?;
         if let Some(r) = &self.job.router {
             self.decoder.thinking_until = r.body_boundary(self.job.output.structured());
@@ -336,8 +339,8 @@ impl Session {
 
     // Close the answer and log the request.
     pub(super) fn finish(mut self, model: &impl Model) -> Result<()> {
-        self.decoder.finish();
         let writing = self.start.elapsed().as_secs_f64() - self.prefill;
+        self.decoder.finish();
         self.log(model, writing);
         let input = self.job.prompt.len();
         let usage = json!({"prompt_tokens":input,"prompt_tokens_details":{"cached_tokens":self.reused},"completion_tokens":self.count,"completion_tokens_details":{"reasoning_tokens":self.reasoning_tokens},"total_tokens":input+self.count});

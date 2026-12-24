@@ -229,7 +229,7 @@ fn profile_token_pass() -> Result<()> {
     };
     let s = &m.s;
     let parts: Vec<(&str, CudaGraph)> = vec![
-        ("whole pass", m.record(false)?),
+        ("whole pass", m.record(false, true)?),
         (
             "stream read/write",
             m.capture(|| {
@@ -283,7 +283,7 @@ fn profile_token_pass() -> Result<()> {
         ),
         (
             "  routed experts",
-            m.capture(|| moes().try_for_each(|x| m.experts(&x.up, &x.down)))?,
+            m.capture(|| moes().try_for_each(|x| m.experts(x)))?,
         ),
         (
             "  router",

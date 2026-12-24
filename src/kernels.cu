@@ -19,6 +19,69 @@ typedef unsigned char byte;
 #endif
 #define PLANE (512*QINTS)
 
+// Programmatic Dependent Launch (Hopper/Blackwell sm_90+): overlaps kernel launch/prologue
+// with the previous kernel's tail while preserving strict stream memory ordering.
+DEVICE void pdl_wait(){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+DEVICE void pdl_launch_dependents(){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// NVFP4 KV cache helpers (1x16 E2M1 codes + E4M3 scale per 16 channels, Blackwell sm_120).
+DEVICE unsigned kv4_e4m3_encode(float v){
+    unsigned short p;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p) : "f"(v), "f"(v));
+    return (unsigned)(p & 0xffu);
+}
+DEVICE float kv4_e4m3_to_f(unsigned b){
+    unsigned h2;
+    unsigned short p = (unsigned short)(b | (b << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(p));
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)(h2 & 0xffffu)));
+    return f;
+}
+DEVICE unsigned kv4_e2m1_code(float v){
+    float a = fabsf(v);
+    unsigned m;
+    if(a <= 0.25f) m = 0;
+    else if(a < 0.75f) m = 1;
+    else if(a <= 1.25f) m = 2;
+    else if(a < 1.75f) m = 3;
+    else if(a <= 2.5f) m = 4;
+    else if(a < 3.5f) m = 5;
+    else if(a <= 5.0f) m = 6;
+    else m = 7;
+    return m | ((__float_as_uint(v) >> 31) << 3);
+}
+DEVICE uint4 kv4_decode8(unsigned codes, unsigned scale_byte){
+    unsigned sc2;
+    unsigned short p = (unsigned short)(scale_byte | (scale_byte << 8));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sc2) : "h"(p));
+    uint4 out;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        ".reg .b32 t0, t1, t2, t3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "mul.rn.f16x2 %0, t0, %5;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "mul.rn.f16x2 %2, t2, %5;\n"
+        "mul.rn.f16x2 %3, t3, %5;\n"
+        "}\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "r"(codes), "r"(sc2));
+    return out;
+}
+
 DEVICE float fp16(const byte *p) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(*(const unsigned short*)p));

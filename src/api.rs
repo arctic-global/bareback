@@ -7,7 +7,10 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{Read, Write},
+};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 mod schedule;
@@ -79,6 +82,13 @@ struct Job {
     temp: f32,
     top_p: f32,
     top_k: usize,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    repetition_penalty: f32,
+    repeat_last_n: usize,
+    generated: Vec<u32>,
+    recent: VecDeque<u32>,
+    recent_counts: HashMap<u32, u32>,
     stream: bool,
     usage: bool,
     // The answer opens inside the reasoning.
@@ -164,17 +174,28 @@ impl Job {
         let temp = number("temperature", 0.0)?;
         let top_p = number("top_p", 0.95)?;
         let top_k = integer("top_k", 20)? as usize;
+        let presence_penalty = number("presence_penalty", 0.0)?;
+        let frequency_penalty = number("frequency_penalty", 0.0)?;
+        let repetition_penalty = number("repetition_penalty", 1.0)?;
+        let repeat_last_n = integer("repeat_last_n", 256)? as usize;
         ensure!(
             (0.0..=2.0).contains(&temp)
                 && top_p > 0.
                 && top_p <= 1.
-                && (1..=tok.vocab_size()).contains(&top_k),
-            "invalid temperature, top_p or top_k"
+                && (1..=tok.vocab_size()).contains(&top_k)
+                && (-2.0..=2.0).contains(&presence_penalty)
+                && (-2.0..=2.0).contains(&frequency_penalty)
+                && (0.5..=2.0).contains(&repetition_penalty),
+            "invalid sampling parameters"
         );
+        let has_penalties = presence_penalty != 0.0
+            || frequency_penalty != 0.0
+            || (repetition_penalty - 1.0).abs() > 1e-6;
         let max_k = model.max_gpu_k();
         let eligible = matches!(spec, Mode::Auto | Mode::Hybrid | Mode::Dflash)
             && has_draft
             && model.supports_blocks()
+            && !has_penalties
             && std::env::var("BAREBACK_GPU_ACCEPT").as_deref() != Ok("0")
             && top_k <= max_k;
         let block = match &j["rejection_sample_method"] {
@@ -230,6 +251,13 @@ impl Job {
             temp,
             top_p,
             top_k,
+            presence_penalty,
+            frequency_penalty,
+            repetition_penalty,
+            repeat_last_n,
+            generated: Vec::new(),
+            recent: VecDeque::new(),
+            recent_counts: HashMap::new(),
             stream,
             usage,
             stops,
@@ -273,21 +301,96 @@ impl Job {
                 return Ok(id);
             }
         }
-        if self.temp == 0. && mask.is_none() {
+        let has_penalties = self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || (self.repetition_penalty - 1.0).abs() > 1e-6;
+        let (loop_period, loop_reps) = self.detect_loop();
+        let breaking_loop = loop_reps >= 2 && loop_period * loop_reps >= 12;
+
+        if self.temp == 0. && mask.is_none() && !has_penalties && !breaking_loop {
             return decoder.greedy(model);
         }
-        let k = if self.temp == 0. { 1 } else { self.top_k };
-        if mask.is_none() {
+        let k = if self.temp == 0. && !has_penalties && !breaking_loop {
+            1
+        } else if has_penalties || breaking_loop {
+            self.top_k.max(64).min(tok.vocab_size())
+        } else {
+            self.top_k
+        };
+        if mask.is_none() && !has_penalties && !breaking_loop {
             if let Some(id) = decoder.sampled(model, &self.rng, self.temp, self.top_p, k, tok)? {
                 let _ = self.rng.f32();
                 return Ok(id);
             }
         }
-        let candidates = decoder.candidates(model, mask.as_ref().map(|m| m.as_slice()), k)?;
+        let mut candidates = decoder.candidates(model, mask.as_ref().map(|m| m.as_slice()), k)?;
+        if has_penalties || breaking_loop {
+            self.apply_penalties(&mut candidates, breaking_loop, loop_period);
+            candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+            if self.temp > 0. && candidates.len() > self.top_k {
+                candidates.truncate(self.top_k);
+            }
+        }
         if self.temp == 0. {
             return Ok(candidates[0].0 as u32);
         }
         Ok(self.sample(candidates, decoder))
+    }
+    pub(super) fn record_token(&mut self, t: u32) {
+        self.generated.push(t);
+        if self.repeat_last_n > 0 {
+            self.recent.push_back(t);
+            *self.recent_counts.entry(t).or_insert(0) += 1;
+            while self.recent.len() > self.repeat_last_n {
+                if let Some(old) = self.recent.pop_front() {
+                    if let Some(c) = self.recent_counts.get_mut(&old) {
+                        *c -= 1;
+                        if *c == 0 {
+                            self.recent_counts.remove(&old);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Detects an exact repeating suffix cycle of length 1..=128 at the end of generated tokens.
+    // Returns (period, consecutive_repeats).
+    pub(super) fn detect_loop(&self) -> (usize, usize) {
+        detect_suffix_loop(&self.generated)
+    }
+    fn apply_penalties(
+        &self,
+        candidates: &mut [(usize, f32)],
+        breaking_loop: bool,
+        loop_period: usize,
+    ) {
+        let cycle_tail = if breaking_loop && loop_period > 0 && self.generated.len() >= loop_period {
+            &self.generated[self.generated.len() - loop_period..]
+        } else {
+            &[]
+        };
+        let next_in_cycle = cycle_tail.first().copied();
+        for (id, logit) in candidates.iter_mut() {
+            let tid = *id as u32;
+            if let Some(&cnt) = self.recent_counts.get(&tid) {
+                if self.repetition_penalty != 1.0 {
+                    if *logit > 0.0 {
+                        *logit /= self.repetition_penalty;
+                    } else {
+                        *logit *= self.repetition_penalty;
+                    }
+                }
+                *logit -= self.presence_penalty + self.frequency_penalty * (cnt as f32);
+            }
+            if breaking_loop {
+                if Some(tid) == next_in_cycle {
+                    // Strongly discourage continuing the exact repeating cycle.
+                    *logit -= 6.0;
+                } else if cycle_tail.contains(&tid) {
+                    *logit -= 1.5;
+                }
+            }
+        }
     }
     fn sample(&mut self, mut candidates: Vec<(usize, f32)>, decoder: &mut Decoder) -> u32 {
         let max = candidates[0].1;
@@ -313,6 +416,30 @@ impl Job {
         }
         candidates[0].0 as u32
     }
+}
+
+// Detects an exact repeating suffix cycle of length 1..=128 at the end of `tokens`.
+// Returns (period, consecutive_repeats) for the strongest detected repetition.
+fn detect_suffix_loop(tokens: &[u32]) -> (usize, usize) {
+    let n = tokens.len();
+    if n < 8 {
+        return (0, 0);
+    }
+    let max_p = 128.min(n / 2);
+    let mut best = (0usize, 0usize);
+    for p in 1..=max_p {
+        let pat = &tokens[n - p..];
+        let mut reps = 1usize;
+        let mut pos = n - p;
+        while pos >= p && &tokens[pos - p..pos] == pat {
+            reps += 1;
+            pos -= p;
+        }
+        if reps >= 2 && p * reps > best.0 * best.1 {
+            best = (p, reps);
+        }
+    }
+    best
 }
 
 // Withhold a partial UTF-8 code point or stop sequence until it is unambiguous.
@@ -399,5 +526,16 @@ mod tests {
         assert_eq!(consume(&mut p, &[], false), ("A".into(), false));
         p.push(0xac);
         assert_eq!(consume(&mut p, &[], false), ("\u{20ac}".into(), false));
+    }
+    #[test]
+    fn loop_detection() {
+        // Non-repeating sequence
+        assert_eq!(detect_suffix_loop(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), (0, 0));
+        // 6-token phrase repeating 3 times
+        let mut v = vec![99, 100];
+        for _ in 0..3 {
+            v.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        }
+        assert_eq!(detect_suffix_loop(&v), (6, 3));
     }
 }

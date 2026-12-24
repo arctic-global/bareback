@@ -13,6 +13,7 @@
 #define MG_SPLITS 64
 #define MG_SPLIT_KEYS 512
 #define MG_Q4K 144
+#define MG_Q5K 176
 // Q6_K blocks padded from 210 to 224 bytes at load, so 16-byte loads align.
 #define MG_Q6K 224
 #define MG_NEG (-1e30f)
@@ -35,6 +36,8 @@ DEVICE void mg_q8(float v,int *qx,float2 *qd){
 KERNEL mg_norm_quant(const float *x,const float *w,int *qx,float2 *qd,int n,float eps){
     size_t z=blockIdx.x;
     x+=z*n; qx+=z*(n/4); qd+=z*(n/32);
+    pdl_wait();
+    pdl_launch_dependents();
     float ss=0.f;
     for(int i=T;i<n;i+=blockDim.x) ss+=x[i]*x[i];
     float r=rsqrtf(sum(ss)/n+eps);
@@ -48,6 +51,8 @@ KERNEL mg_quant(const float *x,int *qx,float2 *qd,int n){
     int c=B*(blockDim.x>>5)+(T>>5);
     size_t z=blockIdx.y;
     if(c>=n/32) return;
+    pdl_wait();
+    pdl_launch_dependents();
     mg_q8(x[z*n+c*32+(T&31)],qx+z*(n/4)+c*8,qd+z*(n/32)+c);
 }
 // Fused x += rmsnorm(y, 1e-8)*pw, optional drafter feature tap, and next rmsnorm+Q8 quant.
@@ -55,6 +60,8 @@ KERNEL __launch_bounds__(1024) mg_post_norm(const float *y,const float *pw,float
                                             const float *nw,int *qx,float2 *qd,int n,float eps){
     size_t z=B;
     y+=z*n; x+=z*n;
+    pdl_wait();
+    pdl_launch_dependents();
     float yv[7], ssy=0.f;
     #pragma unroll
     for(int k=0;k<7;k++){
@@ -85,6 +92,8 @@ KERNEL __launch_bounds__(1024) mg_post_norm(const float *y,const float *pw,float
 // Logit scale, then the tanh softcap.
 KERNEL mg_logits(float *l,size_t n,float scale,float cap){
     size_t i=(size_t)B*blockDim.x+T;
+    pdl_wait();
+    pdl_launch_dependents();
     if(i<n) l[i]=cap*tanhf(l[i]*scale/cap);
 }
 // Index of the largest value of each row (blockIdx.x), lowest index on ties.
@@ -92,6 +101,8 @@ KERNEL mg_argmax(const float *x,int n,int *out){
     __shared__ float bv[32];
     __shared__ int bi[32];
     x+=(size_t)B*n;
+    pdl_wait();
+    pdl_launch_dependents();
     float v=MG_NEG;
     int i=0;
     for(int k=T;k<n;k+=blockDim.x) if(x[k]>v){ v=x[k]; i=k; }
@@ -207,6 +218,27 @@ KERNEL mg_embed(const int *ids,const byte *embd,float *x,int norm){
     #pragma unroll
     for(int b=0;b<26;b++) x[b*256+T]=v[b]*r;
 }
+// Q5_K embedding rows `ids[0..n)` into `x`, RMS-normed when `norm` is nonzero.
+KERNEL mg_embed_q5k(const int *ids,const byte *embd,float *x,int norm){
+    int z=B, id=ids[z];
+    const byte *row=embd+(size_t)id*(6656/256)*MG_Q5K;
+    x+=(size_t)z*6656;
+    int j=T>>5, l=T&31;
+    float v[26], ss=0.f;
+    #pragma unroll
+    for(int b=0;b<26;b++){
+        const byte *blk=row+b*MG_Q5K;
+        float dsc,dmm;
+        mg_q4k_scales(blk,j,dsc,dmm);
+        unsigned q=((blk[48+32*(j>>1)+l]>>(4*(j&1)))&15u)|(((blk[16+l]>>j)&1u)<<4);
+        float y=dsc*(float)q-dmm;
+        v[b]=y;
+        ss+=y*y;
+    }
+    float r=norm?rsqrtf(sum(ss)/6656.f+1e-5f):1.f;
+    #pragma unroll
+    for(int b=0;b<26;b++) x[b*256+T]=v[b]*r;
+}
 // Word i (4 values) of chunk c: values 0..15.
 DEVICE int mg_q4k_word(const byte *b,int j,int i){
     unsigned u=*(const unsigned*)(b+16+32*(j>>1)+4*i);
@@ -246,6 +278,24 @@ DEVICE float mg_chunk_dot(const byte *row,int c,const int *x,float2 ds){
         mg_q4k_scales(b,j,dsc,dmm);
         return dsc*ds.x*(float)dot-dmm*ds.y;
     }
+    if(K==13){
+        const byte *b=row+(size_t)(c>>3)*MG_Q5K;
+        const uint4 *qh=(const uint4*)(b+16);
+        const uint4 *q=(const uint4*)(b+48+32*(j>>1));
+        uint4 ha=__ldg(qh), hb=__ldg(qh+1);
+        uint4 a=__ldg(q), e=__ldg(q+1);
+        unsigned h[8]={ha.x,ha.y,ha.z,ha.w,hb.x,hb.y,hb.z,hb.w};
+        unsigned u[8]={a.x,a.y,a.z,a.w,e.x,e.y,e.z,e.w};
+        int sh=4*(j&1), dot=0;
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            unsigned w=((u[i]>>sh)&0x0f0f0f0fu)|(((h[i]>>j)&0x01010101u)<<4);
+            dot=__dp4a((int)w,xs[i],dot);
+        }
+        float dsc,dmm;
+        mg_q4k_scales(b,j,dsc,dmm);
+        return dsc*ds.x*(float)dot-dmm*ds.y;
+    }
     const byte *b=row+(size_t)(c>>3)*MG_Q6K;
     int h=j>>2,k=j&3;
     const uint4 *ql=(const uint4*)(b+64*h+32*(k&1));
@@ -266,7 +316,7 @@ DEVICE float mg_chunk_dot(const byte *row,int c,const int *x,float2 ds){
 
 template<int K>
 DEVICE float mg_row_dot(const byte *w,int r,int cols,const int *qx,const float2 *qd){
-    const byte *row=w+(size_t)r*(cols/256)*(K==12?MG_Q4K:MG_Q6K);
+    const byte *row=w+(size_t)r*(cols/256)*(K==12?MG_Q4K:(K==13?MG_Q5K:MG_Q6K));
     float acc=0.f;
     #pragma unroll 2
     for(int c=T&31;c<cols/32;c+=32) acc+=mg_chunk_dot<K>(row,c,qx+c*8,qd[c]);
@@ -278,15 +328,20 @@ template<int K>
 DEVICE void mg_mv(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int add){
     int r=B*(blockDim.x>>5)+(T>>5);
     if(r>=rows) return;
+    pdl_wait();
+    pdl_launch_dependents();
     float s=mg_row_dot<K>(w,r,cols,qx,qd);
     if((T&31)==0) y[r]=(add?y[r]:0.f)+s;
 }
 KERNEL mg_mv_q4k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int add){ mg_mv<12>(w,qx,qd,y,cols,rows,add); }
+KERNEL mg_mv_q5k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int add){ mg_mv<13>(w,qx,qd,y,cols,rows,add); }
 KERNEL mg_mv_q6k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int add){ mg_mv<14>(w,qx,qd,y,cols,rows,add); }
 
 // 4 warps per row for short Q6_K matrices (attn_v: 256 rows x 6656 cols).
 KERNEL __launch_bounds__(128) mg_mv4_q6k(const byte *w,const int *qx,const float2 *qd,float *y,int cols){
     const byte *row=w+(size_t)B*(cols/256)*MG_Q6K;
+    pdl_wait();
+    pdl_launch_dependents();
     float acc=0.f;
     for(int c=T;c<cols/32;c+=128) acc+=mg_chunk_dot<14>(row,c,qx+c*8,qd[c]);
     float s=sum(acc);
@@ -298,8 +353,10 @@ template<int K>
 DEVICE void mg_mv_glu(const byte *g,const byte *u,const int *qx,const float2 *qd,float *y,int cols,int rows){
     int r=B*(blockDim.x>>5)+(T>>5);
     if(r>=rows) return;
-    size_t stride=(size_t)(cols/256)*(K==12?MG_Q4K:MG_Q6K);
+    size_t stride=(size_t)(cols/256)*(K==12?MG_Q4K:(K==13?MG_Q5K:MG_Q6K));
     const byte *rg=g+(size_t)r*stride, *ru=u+(size_t)r*stride;
+    pdl_wait();
+    pdl_launch_dependents();
     float a=0.f, b=0.f;
     #pragma unroll 2
     for(int c=T&31;c<cols/32;c+=32){
@@ -324,6 +381,29 @@ DEVICE void mg_mv_glu(const byte *g,const byte *u,const int *qx,const float2 *qd
             mg_q4k_scales(bu,j,us,um);
             a+=gs*ds.x*(float)dg-gm*ds.y;
             b+=us*ds.x*(float)du-um*ds.y;
+        } else if(K==13){
+            int j=c&7, sh=4*(j&1), dg=0, du=0;
+            const byte *bg=rg+(size_t)(c>>3)*MG_Q5K, *bu=ru+(size_t)(c>>3)*MG_Q5K;
+            uint4 gha=__ldg((const uint4*)(bg+16)), ghb=__ldg((const uint4*)(bg+32));
+            uint4 ga=__ldg((const uint4*)(bg+48+32*(j>>1))), gb=__ldg((const uint4*)(bg+64+32*(j>>1)));
+            uint4 uha=__ldg((const uint4*)(bu+16)), uhb=__ldg((const uint4*)(bu+32));
+            uint4 ua=__ldg((const uint4*)(bu+48+32*(j>>1))), ub=__ldg((const uint4*)(bu+64+32*(j>>1)));
+            unsigned gh[8]={gha.x,gha.y,gha.z,gha.w,ghb.x,ghb.y,ghb.z,ghb.w};
+            unsigned gu[8]={ga.x,ga.y,ga.z,ga.w,gb.x,gb.y,gb.z,gb.w};
+            unsigned uh[8]={uha.x,uha.y,uha.z,uha.w,uhb.x,uhb.y,uhb.z,uhb.w};
+            unsigned uu[8]={ua.x,ua.y,ua.z,ua.w,ub.x,ub.y,ub.z,ub.w};
+            #pragma unroll
+            for(int i=0;i<8;i++){
+                unsigned gw=((gu[i]>>sh)&0x0f0f0f0fu)|(((gh[i]>>j)&0x01010101u)<<4);
+                unsigned uw=((uu[i]>>sh)&0x0f0f0f0fu)|(((uh[i]>>j)&0x01010101u)<<4);
+                dg=__dp4a((int)gw,xs[i],dg);
+                du=__dp4a((int)uw,xs[i],du);
+            }
+            float gs,gm,us,um;
+            mg_q4k_scales(bg,j,gs,gm);
+            mg_q4k_scales(bu,j,us,um);
+            a+=gs*ds.x*(float)dg-gm*ds.y;
+            b+=us*ds.x*(float)du-um*ds.y;
         } else {
             a+=mg_chunk_dot<K>(rg,c,qx+c*8,ds);
             b+=mg_chunk_dot<K>(ru,c,qx+c*8,ds);
@@ -333,6 +413,7 @@ DEVICE void mg_mv_glu(const byte *g,const byte *u,const int *qx,const float2 *qd
     if((T&31)==0) y[r]=mg_silu(a)*b;
 }
 KERNEL mg_glu_q4k(const byte *g,const byte *u,const int *qx,const float2 *qd,float *y,int cols,int rows){ mg_mv_glu<12>(g,u,qx,qd,y,cols,rows); }
+KERNEL mg_glu_q5k(const byte *g,const byte *u,const int *qx,const float2 *qd,float *y,int cols,int rows){ mg_mv_glu<13>(g,u,qx,qd,y,cols,rows); }
 KERNEL mg_glu_q6k(const byte *g,const byte *u,const int *qx,const float2 *qd,float *y,int cols,int rows){ mg_mv_glu<14>(g,u,qx,qd,y,cols,rows); }
 
 // ---- Prompt matrices: int8 tensor cores, 16 rows per warp, 64 positions per block ----
@@ -377,11 +458,12 @@ DEVICE float2 mg_f4_scales(const byte *b,int j){
 
 // Evaluates one staged superblock (256 cols) of b0 (row g) and b1 (row g+8)
 // against `live` groups of 8 positions starting at group `n0`.
-template<int K,int MAX_LIVE>
-DEVICE void mg_sb_smem(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
-                       const int (*sx)[MG_STAGE_INTS],const float2 (*se)[MG_SCALE_ROW],
-                       int g,int t,int n0,int live){
-    if(K==12){
+template<int K,int MAX_LIVE> struct MgSbSmem;
+
+template<int MAX_LIVE> struct MgSbSmem<12,MAX_LIVE> {
+    static DEVICE void run(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
+                           const int (*sx)[MG_STAGE_INTS],const float2 (*se)[MG_SCALE_ROW],
+                           int g,int t,int n0,int live){
         float d0=fp16(b0), dm0=fp16(b0+2), d1=fp16(b1), dm1=fp16(b1+2);
         const byte *s0=b0+4, *s1=b1+4;
         #pragma unroll
@@ -413,7 +495,57 @@ DEVICE void mg_sb_smem(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
                 }
             }
         }
-    } else if(K==14){
+    }
+};
+
+template<int MAX_LIVE> struct MgSbSmem<13,MAX_LIVE> {
+    static DEVICE void run(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
+                           const int (*sx)[MG_STAGE_INTS],const float2 (*se)[MG_SCALE_ROW],
+                           int g,int t,int n0,int live){
+        float d0=fp16(b0), dm0=fp16(b0+2), d1=fp16(b1), dm1=fp16(b1+2);
+        const byte *s0=b0+4, *s1=b1+4;
+        unsigned h0a=*(const unsigned*)(b0+16+4*t), h0b=*(const unsigned*)(b0+32+4*t);
+        unsigned h1a=*(const unsigned*)(b1+16+4*t), h1b=*(const unsigned*)(b1+32+4*t);
+        #pragma unroll
+        for(int h=0;h<4;h++){
+            unsigned q0a=*(const unsigned*)(b0+48+32*h+4*t), q0b=*(const unsigned*)(b0+64+32*h+4*t);
+            unsigned q1a=*(const unsigned*)(b1+48+32*h+4*t), q1b=*(const unsigned*)(b1+64+32*h+4*t);
+            #pragma unroll
+            for(int sub=0;sub<2;sub++){
+                int j=2*h+sub, sh=4*sub;
+                int a[4]={
+                    (int)(((q0a>>sh)&0x0f0f0f0fu)|(((h0a>>j)&0x01010101u)<<4)),
+                    (int)(((q1a>>sh)&0x0f0f0f0fu)|(((h1a>>j)&0x01010101u)<<4)),
+                    (int)(((q0b>>sh)&0x0f0f0f0fu)|(((h0b>>j)&0x01010101u)<<4)),
+                    (int)(((q1b>>sh)&0x0f0f0f0fu)|(((h1b>>j)&0x01010101u)<<4))
+                };
+                int sc0=j<4?(s0[j]&63):((s0[j+4]&15)|((s0[j-4]>>6)<<4));
+                int m0 =j<4?(s0[j+4]&63):((s0[j+4]>>4)|((s0[j]>>6)<<4));
+                int sc1=j<4?(s1[j]&63):((s1[j+4]&15)|((s1[j-4]>>6)<<4));
+                int m1 =j<4?(s1[j+4]&63):((s1[j+4]>>4)|((s1[j]>>6)<<4));
+                float ds0=d0*(float)sc0, ms0=dm0*(float)m0, ds1=d1*(float)sc1, ms1=dm1*(float)m1;
+                #pragma unroll
+                for(int n=0;n<MAX_LIVE;n++){
+                    if(n>=live) break;
+                    int ng=n0+n;
+                    const int *b=sx[8*ng+g]+j*8;
+                    int v[4];
+                    mg_mma32(v,a,b[t],b[t+4]);
+                    float2 e0=se[8*ng+2*t][j], e1=se[8*ng+2*t+1][j];
+                    acc[n][0]+=v[0]*(ds0*e0.x)-ms0*e0.y;
+                    acc[n][1]+=v[1]*(ds0*e1.x)-ms0*e1.y;
+                    acc[n][2]+=v[2]*(ds1*e0.x)-ms1*e0.y;
+                    acc[n][3]+=v[3]*(ds1*e1.x)-ms1*e1.y;
+                }
+            }
+        }
+    }
+};
+
+template<int MAX_LIVE> struct MgSbSmem<14,MAX_LIVE> {
+    static DEVICE void run(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
+                           const int (*sx)[MG_STAGE_INTS],const float2 (*se)[MG_SCALE_ROW],
+                           int g,int t,int n0,int live){
         float d0=fp16(b0+208), d1=fp16(b1+208);
         const signed char *sc0=(const signed char*)(b0+192), *sc1=(const signed char*)(b1+192);
         #pragma unroll
@@ -450,7 +582,13 @@ DEVICE void mg_sb_smem(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
                 }
             }
         }
-    } else {
+    }
+};
+
+template<int MAX_LIVE> struct MgSbSmem<MG_F4,MAX_LIVE> {
+    static DEVICE void run(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
+                           const int (*sx)[MG_STAGE_INTS],const float2 (*se)[MG_SCALE_ROW],
+                           int g,int t,int n0,int live){
         #pragma unroll
         for(int j=0;j<8;j++){
             int lo0=mg_f4_word(b0,j,t), lo1=mg_f4_word(b1,j,t);
@@ -472,11 +610,19 @@ DEVICE void mg_sb_smem(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
             }
         }
     }
+};
+
+template<int K,int MAX_LIVE>
+DEVICE void mg_sb_smem(float acc[MAX_LIVE][4],const byte *b0,const byte *b1,
+                       const int (*sx)[MG_STAGE_INTS],const float2 (*se)[MG_SCALE_ROW],
+                       int g,int t,int n0,int live){
+    MgSbSmem<K,MAX_LIVE>::run(acc,b0,b1,sx,se,g,t,n0,live);
 }
 
 // 16-byte units of one superblock in the file and in shared memory. Q6_K
 // rows are spaced 240 bytes apart there so the fragment loads avoid bank conflicts.
 template<int K> struct MgUnits { static const int file=9, smem=9; };
+template<> struct MgUnits<13> { static const int file=11, smem=11; };
 template<> struct MgUnits<14> { static const int file=14, smem=15; };
 
 DEVICE void mg_cp16(void *dst,const void *src,bool valid){
@@ -572,12 +718,15 @@ DEVICE void mg_mm(const byte *w,const int *qx,const float2 *qd,float *y,int cols
 }
 KERNEL __launch_bounds__(256) mg_mm_q4k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<12,4,2>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(256) mg_mm128_q4k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<12,8,1>(w,qx,qd,y,cols,rows,n,ys); }
+KERNEL __launch_bounds__(256) mg_mm_q5k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<13,4,2>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(256) mg_mm_q6k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<14,4,2>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(256) mg_mm_f4(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys,float scale){ mg_mm<MG_F4,4,2>(w,qx,qd,y,cols,rows,n,ys,scale); }
 KERNEL __launch_bounds__(128) mg_mm16_q4k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<12,2,1>(w,qx,qd,y,cols,rows,n,ys); }
+KERNEL __launch_bounds__(128) mg_mm16_q5k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<13,2,1>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(128) mg_mm16_q6k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<14,2,1>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(128) mg_mm16_f4(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys,float scale){ mg_mm<MG_F4,2,1>(w,qx,qd,y,cols,rows,n,ys,scale); }
 KERNEL __launch_bounds__(128) mg_mm32_q4k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<12,4,1>(w,qx,qd,y,cols,rows,n,ys); }
+KERNEL __launch_bounds__(128) mg_mm32_q5k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<13,4,1>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(128) mg_mm32_q6k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mm<14,4,1>(w,qx,qd,y,cols,rows,n,ys); }
 
 // Fused cp.async SwiGLU + Q8 quant: R2 output rows per CTA (R2 gate + R2 up),
@@ -646,11 +795,14 @@ DEVICE void mg_mm_glu(const byte *wg,const byte *wu,const int *qx,const float2 *
     }
 }
 KERNEL __launch_bounds__(128) mg_mm16_glu_q4k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<12,32,2,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
+KERNEL __launch_bounds__(128) mg_mm16_glu_q5k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<13,32,2,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
 KERNEL __launch_bounds__(128) mg_mm16_glu_q6k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<14,32,2,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
 KERNEL __launch_bounds__(128) mg_mm16_glu_f4(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n,float sg,float su){ mg_mm_glu<MG_F4,32,2,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n,sg,su); }
 KERNEL __launch_bounds__(128) mg_mm32_glu_q4k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<12,32,4,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
+KERNEL __launch_bounds__(128) mg_mm32_glu_q5k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<13,32,4,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
 KERNEL __launch_bounds__(128) mg_mm32_glu_q6k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<14,32,4,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
 KERNEL __launch_bounds__(256) mg_mm_glu_q4k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<12,64,8,1>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
+KERNEL __launch_bounds__(256) mg_mm_glu_q5k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<13,32,4,2>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
 KERNEL __launch_bounds__(256) mg_mm_glu_q6k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,int *qxo,float2 *qdo,int cols,int rows,int n){ mg_mm_glu<14,32,4,2>(wg,wu,qx,qd,qxo,qdo,cols,rows,n); }
 
 // ---- Small-batch matrices (n <= 4): 1 warp per row, coalesced weight loads ----
@@ -666,6 +818,18 @@ DEVICE void mg_decode_chunk(const byte *row,int c,int wq[8],float &s0,float &s1)
         int sh=4*(j&1);
         #pragma unroll
         for(int i=0;i<8;i++) wq[i]=(int)((u[i]>>sh)&0x0f0f0f0fu);
+        mg_q4k_scales(b,j,s0,s1);
+    } else if(K==13){
+        const byte *b=row+(size_t)(c>>3)*MG_Q5K;
+        const uint4 *qh=(const uint4*)(b+16);
+        const uint4 *q=(const uint4*)(b+48+32*(j>>1));
+        uint4 ha=__ldg(qh), hb=__ldg(qh+1);
+        uint4 a=__ldg(q), e=__ldg(q+1);
+        unsigned h[8]={ha.x,ha.y,ha.z,ha.w,hb.x,hb.y,hb.z,hb.w};
+        unsigned u[8]={a.x,a.y,a.z,a.w,e.x,e.y,e.z,e.w};
+        int sh=4*(j&1);
+        #pragma unroll
+        for(int i=0;i<8;i++) wq[i]=(int)(((u[i]>>sh)&0x0f0f0f0fu)|(((h[i]>>j)&0x01010101u)<<4));
         mg_q4k_scales(b,j,s0,s1);
     } else {
         const byte *b=row+(size_t)(c>>3)*MG_Q6K;
@@ -687,7 +851,7 @@ DEVICE void mg_decode_chunk(const byte *row,int c,int wq[8],float &s0,float &s1)
 
 template<int K>
 DEVICE float mg_dot8(const int wq[8],const int xs[8],float s0,float s1,float2 ds){
-    if(K==12){
+    if(K==12||K==13){
         int dot=0;
         #pragma unroll
         for(int i=0;i<8;i++) dot=__dp4a(wq[i],xs[i],dot);
@@ -705,7 +869,7 @@ template<int K>
 DEVICE void mg_mvn(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){
     int r=B*(blockDim.x>>5)+(T>>5);
     if(r>=rows) return;
-    const byte *row=w+(size_t)r*(cols/256)*(K==12?MG_Q4K:MG_Q6K);
+    const byte *row=w+(size_t)r*(cols/256)*(K==12?MG_Q4K:(K==13?MG_Q5K:MG_Q6K));
     float acc[4]={};
     int nchunks=cols/32;
     for(int c=T&31;c<nchunks;c+=32){
@@ -728,13 +892,14 @@ DEVICE void mg_mvn(const byte *w,const int *qx,const float2 *qd,float *y,int col
     }
 }
 KERNEL __launch_bounds__(128) mg_mvn_q4k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mvn<12>(w,qx,qd,y,cols,rows,n,ys); }
+KERNEL __launch_bounds__(128) mg_mvn_q5k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mvn<13>(w,qx,qd,y,cols,rows,n,ys); }
 KERNEL __launch_bounds__(128) mg_mvn_q6k(const byte *w,const int *qx,const float2 *qd,float *y,int cols,int rows,int n,int ys){ mg_mvn<14>(w,qx,qd,y,cols,rows,n,ys); }
 
 template<int K>
 DEVICE void mg_glu_mvn(const byte *wg,const byte *wu,const int *qx,const float2 *qd,float *y,int cols,int rows,int n){
     int r=B*(blockDim.x>>5)+(T>>5);
     if(r>=rows) return;
-    size_t stride=(size_t)(cols/256)*(K==12?MG_Q4K:MG_Q6K);
+    size_t stride=(size_t)(cols/256)*(K==12?MG_Q4K:(K==13?MG_Q5K:MG_Q6K));
     const byte *rg=wg+(size_t)r*stride, *ru=wu+(size_t)r*stride;
     float ag[4]={}, au[4]={};
     int nchunks=cols/32;
@@ -761,21 +926,47 @@ DEVICE void mg_glu_mvn(const byte *wg,const byte *wu,const int *qx,const float2 
     }
 }
 KERNEL __launch_bounds__(128) mg_glu_n_q4k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,float *y,int cols,int rows,int n){ mg_glu_mvn<12>(wg,wu,qx,qd,y,cols,rows,n); }
+KERNEL __launch_bounds__(128) mg_glu_n_q5k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,float *y,int cols,int rows,int n){ mg_glu_mvn<13>(wg,wu,qx,qd,y,cols,rows,n); }
 KERNEL __launch_bounds__(128) mg_glu_n_q6k(const byte *wg,const byte *wu,const int *qx,const float2 *qd,float *y,int cols,int rows,int n){ mg_glu_mvn<14>(wg,wu,qx,qd,y,cols,rows,n); }
 
 // ---- Attention ----
 
+// Stores 128 channels (4 per lane of a 32-thread warp) as one 72-byte NVFP4 cell
+// (64 bytes E2M1 codes + 8 bytes E4M3 scales, 1 scale per 16 channels).
+DEVICE void mg_store_kv_fp4(byte *cell,const float x[4],int lane){
+    float a=fmaxf(fmaxf(fabsf(x[0]),fabsf(x[1])),fmaxf(fabsf(x[2]),fabsf(x[3])));
+    a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,1));
+    a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,2));
+    unsigned sb=kv4_e4m3_encode(fmaxf(a,6.f*0.001953125f)*(1.f/6.f));
+    float inv=1.f/kv4_e4m3_to_f(sb);
+    unsigned c0=kv4_e2m1_code(fminf(fmaxf(x[0]*inv,-6.f),6.f));
+    unsigned c1=kv4_e2m1_code(fminf(fmaxf(x[1]*inv,-6.f),6.f));
+    unsigned c2=kv4_e2m1_code(fminf(fmaxf(x[2]*inv,-6.f),6.f));
+    unsigned c3=kv4_e2m1_code(fminf(fmaxf(x[3]*inv,-6.f),6.f));
+    cell[2*lane]=(byte)(c0|(c1<<4));
+    cell[2*lane+1]=(byte)(c2|(c3<<4));
+    if((lane&3)==0) cell[64+(lane>>2)]=(byte)sb;
+}
+
 // Per position (blockIdx.x) and head (blockIdx.y: 32 q, 2 k, 2 v): RMS-norm
 // q and k heads, rotate them on local layers, store q as floats and k, v as
-// halves in the cache. Local caches are rings of MG_RING positions.
+// halves on local rings or NVFP4 (72 bytes/head) on global layers.
 KERNEL mg_qkv(const float *qkg,const float *v,const float *qn,const float *kn,float *q,
               Half *kc,Half *vc,const int *pos,int rope,int ring,float base,int qkg_s,int v_s){
     int z=blockIdx.x, h=blockIdx.y, lane=T;
+    pdl_wait();
+    pdl_launch_dependents();
     int p=*pos+z, slot=ring?p%MG_RING:p;
     if(h>=MG_HEADS+MG_KV){
         int kh=h-MG_HEADS-MG_KV;
-        for(int d=lane;d<MG_D;d+=32)
-            vc[((size_t)slot*MG_KV+kh)*MG_D+d]=pack_half(v[(size_t)z*v_s+kh*MG_D+d]);
+        const float *vs=v+(size_t)z*v_s+kh*MG_D;
+        if(ring){
+            for(int d=lane;d<MG_D;d+=32)
+                vc[((size_t)slot*MG_KV+kh)*MG_D+d]=pack_half(vs[d]);
+        } else {
+            float x[4]={vs[4*lane],vs[4*lane+1],vs[4*lane+2],vs[4*lane+3]};
+            mg_store_kv_fp4((byte*)vc+((size_t)slot*MG_KV+kh)*72,x,lane);
+        }
         return;
     }
     bool key=h>=MG_HEADS;
@@ -797,8 +988,12 @@ KERNEL mg_qkv(const float *qkg,const float *v,const float *qn,const float *kn,fl
         }
     }
     if(key){
-        Half *dst=kc+((size_t)slot*MG_KV+(h-MG_HEADS))*MG_D+4*lane;
-        for(int i=0;i<4;i++) dst[i]=pack_half(x[i]);
+        if(ring){
+            Half *dst=kc+((size_t)slot*MG_KV+(h-MG_HEADS))*MG_D+4*lane;
+            for(int i=0;i<4;i++) dst[i]=pack_half(x[i]);
+        } else {
+            mg_store_kv_fp4((byte*)kc+((size_t)slot*MG_KV+(h-MG_HEADS))*72,x,lane);
+        }
     } else {
         for(int i=0;i<4;i++) q[((size_t)z*MG_HEADS+h)*MG_D+4*lane+i]=x[i];
     }
@@ -896,23 +1091,46 @@ DEVICE void mg_keys16(MgSoft &s,const unsigned qa[8][4],const Half *k,const Half
 }
 
 // Copies 16 keys and values of kv head kh from position k0 into smem.
-// Positions outside [0, last] read as zeros.
+// Local rings store FP16; global layers store 72-byte NVFP4 cells decoded on the fly.
 DEVICE void mg_stage16(Half *k,Half *vt,const Half *kc,const Half *vc,int kh,int k0,int last,
                        int ring,int lane,int lanes){
-    for(int i=lane;i<16*MG_D/4;i+=lanes){
-        int key=i/(MG_D/4), d=4*(i%(MG_D/4)), p=k0+key;
-        uint2 kv=make_uint2(0,0), vv=make_uint2(0,0);
-        if(p>=0&&p<=last){
-            size_t slot=ring?p%MG_RING:p;
-            size_t at=(slot*MG_KV+kh)*MG_D+d;
-            kv=__ldg((const uint2*)(kc+at));
-            vv=__ldg((const uint2*)(vc+at));
+    if(ring){
+        for(int i=lane;i<16*MG_D/4;i+=lanes){
+            int key=i/(MG_D/4), d=4*(i%(MG_D/4)), p=k0+key;
+            uint2 kv=make_uint2(0,0), vv=make_uint2(0,0);
+            if(p>=0&&p<=last){
+                size_t slot=p%MG_RING;
+                size_t at=(slot*MG_KV+kh)*MG_D+d;
+                kv=__ldg((const uint2*)(kc+at));
+                vv=__ldg((const uint2*)(vc+at));
+            }
+            *(uint2*)(k+key*MG_KPAD+d)=kv;
+            vt[d*MG_VPAD+key]=(Half)(vv.x&0xffff);
+            vt[(d+1)*MG_VPAD+key]=(Half)(vv.x>>16);
+            vt[(d+2)*MG_VPAD+key]=(Half)(vv.y&0xffff);
+            vt[(d+3)*MG_VPAD+key]=(Half)(vv.y>>16);
         }
-        *(uint2*)(k+key*MG_KPAD+d)=kv;
-        vt[d*MG_VPAD+key]=(Half)(vv.x&0xffff);
+        return;
+    }
+    for(int i=lane;i<16*(MG_D/8);i+=lanes){
+        int key=i>>4, d=8*(i&15), p=k0+key;
+        uint4 kv=make_uint4(0,0,0,0), vv=make_uint4(0,0,0,0);
+        if(p>=0&&p<=last){
+            size_t off=((size_t)p*MG_KV+kh)*72;
+            const byte *kcell=(const byte*)kc+off;
+            const byte *vcell=(const byte*)vc+off;
+            kv=kv4_decode8(__ldg((const unsigned*)(kcell+(d>>1))),__ldg(kcell+64+(d>>4)));
+            vv=kv4_decode8(__ldg((const unsigned*)(vcell+(d>>1))),__ldg(vcell+64+(d>>4)));
+        }
+        *(uint4*)(k+key*MG_KPAD+d)=kv;
+        vt[(d+0)*MG_VPAD+key]=(Half)(vv.x&0xffff);
         vt[(d+1)*MG_VPAD+key]=(Half)(vv.x>>16);
         vt[(d+2)*MG_VPAD+key]=(Half)(vv.y&0xffff);
         vt[(d+3)*MG_VPAD+key]=(Half)(vv.y>>16);
+        vt[(d+4)*MG_VPAD+key]=(Half)(vv.z&0xffff);
+        vt[(d+5)*MG_VPAD+key]=(Half)(vv.z>>16);
+        vt[(d+6)*MG_VPAD+key]=(Half)(vv.w&0xffff);
+        vt[(d+7)*MG_VPAD+key]=(Half)(vv.w>>16);
     }
 }
 

@@ -64,6 +64,10 @@ pub trait Model {
     fn supports_blocks(&self) -> bool;
     // The widest block a draft fills.
     fn draft_width(&self) -> usize;
+    // The widest block verify_sized supports (default 32; NemoChonk uses 8).
+    fn max_verify_width(&self) -> usize {
+        32
+    }
     fn draft_cost(&self) -> crate::spec::DraftCost {
         crate::spec::DraftCost::default()
     }
